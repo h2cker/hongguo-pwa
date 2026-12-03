@@ -632,7 +632,7 @@ function callUpstreamPlayInfo(seriesId, videoId) {
 
 function fetchSeriesDetailV5(sid) {
   return new Promise((resolve, reject) => {
-    const req = http.get(`http://127.0.0.1:${SIGNER_PORT}/detail?sid=${encodeURIComponent(sid)}`, { timeout: 15000 }, (res) => {
+    const req = http.get(`${SIGNER_URL}/detail?sid=${encodeURIComponent(sid)}`, { timeout: 15000 }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
