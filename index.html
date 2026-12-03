@@ -2403,7 +2403,11 @@
           const saved = state.history[item.id];
           const startIdx = isLocal ? (item.epIdx || 0) : ((saved && saved.epIdx) || 0);
           const resumeSec = isLocal ? (item.posSec || 0) : ((saved && saved.posSec) || 0);
-          await openSeries(item, [], startIdx, resumeSec);
+          try {
+            await openSeries(item, [], startIdx, resumeSec);
+          } catch (e) {
+            toast("打开剧集失败: " + ((e && e.message) || "请稍后重试"));
+          }
         };
         container.appendChild(card);
       });

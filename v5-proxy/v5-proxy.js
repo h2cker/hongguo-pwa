@@ -630,6 +630,122 @@ function callUpstreamPlayInfo(seriesId, videoId) {
   });
 }
 
+function fetchSeriesDetailV5(sid) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(`http://127.0.0.1:${SIGNER_PORT}/detail?sid=${encodeURIComponent(sid)}`, { timeout: 15000 }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        try {
+          const raw = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (res.statusCode >= 400 || raw.error) {
+            return reject(new Error(raw.error || `signer HTTP ${res.statusCode}`));
+          }
+          const vd = raw && raw.data && raw.data[sid] && raw.data[sid].video_data;
+          const list = (vd && Array.isArray(vd.video_list)) ? vd.video_list : [];
+          if (!list.length) return reject(new Error('empty v5 detail video_list'));
+          const intro = String(vd.series_intro || '').trim();
+          const episodes = list
+            .map((e) => {
+              const vid = e && e.vid != null ? String(e.vid) : '';
+              if (!/^[0-9]{1,30}$/.test(vid)) return null;
+              let title = String(e.title || '').trim();
+              if (title && intro && (title === intro || intro.includes(title))) title = '';
+              return {
+                index: Number(e.vid_index || 0),
+                videoId: vid,
+                title: title.slice(0, 30),
+                cover: String(e.episode_cover || e.cover || ''),
+                duration: Number(e.duration || 0),
+              };
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.index - b.index);
+          if (!episodes.length) return reject(new Error('no valid episodes in v5 detail'));
+          const firstCover = (episodes.find((ep) => ep.cover) || {}).cover || '';
+          resolve({
+            id: String(sid),
+            title: String(vd.series_title || sid),
+            cover: String(vd.series_cover || firstCover),
+            intro,
+            episodeCount: Number(vd.episode_cnt || episodes.length),
+            episodes,
+          });
+        } catch (err) {
+          reject(err);
+        }
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('signer detail timeout')));
+    req.on('error', reject);
+  });
+}
+
+function callUpstreamSeriesDetail(sid) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify({ method: 'SeriesDetail', args: [sid] }), 'utf8');
+    const target = new URL('/api/call', UPSTREAM_API);
+    const req = http.request(
+      target,
+      {
+        method: 'POST',
+        agent: httpAgent,
+        headers: {
+          'content-type': 'application/json',
+          'content-length': payload.length,
+          host: '127.0.0.1:9587',
+          origin: 'http://127.0.0.1:9587',
+          referer: 'http://127.0.0.1:9587/',
+        },
+        timeout: 8000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (parsed && parsed.ok && parsed.data && Array.isArray(parsed.data.episodes) && parsed.data.episodes.length) {
+              return resolve(parsed.data);
+            }
+            reject(new Error((parsed && parsed.error) || 'empty upstream detail'));
+          } catch (e) {
+            reject(e);
+          }
+        });
+        res.on('error', reject);
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('upstream detail timeout')));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+async function resolveSeriesDetailUnified(sid) {
+  const cacheKey = `SeriesDetail:${sid}`;
+  const hit = staticRpcCache.get(cacheKey);
+  if (hit && Date.now() - hit.ts < STATIC_RPC_TTL_MS) {
+    return JSON.parse(hit.buf.toString('utf8'));
+  }
+  let data;
+  try {
+    data = await callUpstreamSeriesDetail(sid);
+  } catch (err) {
+    console.warn(`[SeriesDetail] upstream failed for ${sid}: ${err.message}; trying v5 detail fallback`);
+    data = await fetchSeriesDetailV5(sid);
+  }
+  const respObj = { ok: true, data };
+  const buf = Buffer.from(JSON.stringify(respObj), 'utf8');
+  staticRpcCache.set(cacheKey, { buf, headers: { 'content-type': 'application/json; charset=utf-8' }, ts: Date.now() });
+  if (staticRpcCache.size > 150) {
+    const oldest = staticRpcCache.keys().next().value;
+    staticRpcCache.delete(oldest);
+  }
+  return respObj;
+}
+
 function forwardToShortDramaCat(req, res, bodyBuf, cacheMethod = '') {
   const target = new URL(req.url, UPSTREAM_API);
   const fwdHeaders = {
@@ -745,7 +861,20 @@ const server = http.createServer(async (req, res) => {
       const bodyBuf = Buffer.concat(chunks);
       let parsed = null;
       try { parsed = JSON.parse(bodyBuf.toString('utf8')); } catch (_) {}
-      if (parsed && (parsed.method === 'FeedCategories' || parsed.method === 'RankPanel' || parsed.method === 'SeriesDetail' || parsed.method === 'SearchSuggest' || parsed.method === 'Search')) {
+      if (parsed && parsed.method === 'SeriesDetail' && Array.isArray(parsed.args) && parsed.args[0]) {
+        const sid = String(parsed.args[0] || '').trim();
+        try {
+          const resolved = await resolveSeriesDetailUnified(sid);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(resolved));
+          return;
+        } catch (err) {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: (err && err.message) || '获取剧集详情失败' }));
+          return;
+        }
+      }
+      if (parsed && (parsed.method === 'FeedCategories' || parsed.method === 'RankPanel' || parsed.method === 'SearchSuggest' || parsed.method === 'Search')) {
         const cacheKey = (parsed.method === 'SeriesDetail' || parsed.method === 'SearchSuggest' || parsed.method === 'Search')
           ? `${parsed.method}:${Array.isArray(parsed.args) ? parsed.args.map(x => String(x || '')).join(':') : ''}`
           : parsed.method;

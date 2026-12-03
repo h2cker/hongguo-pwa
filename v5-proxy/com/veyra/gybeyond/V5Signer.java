@@ -184,8 +184,69 @@ public class V5Signer {
         return new String(gunzip(resp.body()), StandardCharsets.UTF_8);
     }
 
-    static String fetchVideoTabModel(String vid, String[] dev, String tabUrl) throws Exception {
+    static final String DETAIL_URL = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_detail/v1";
+    static final String IMAGE_SHRINK = "W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d";
+
+    static String fetchSeriesDetail(String sid, String[] dev) throws Exception {
         long now = System.currentTimeMillis();
+        LinkedHashMap<String, String> values = buildOfficialQuery(dev);
+        String bodyStr = "{\"biz_param\":{\"detail_page_version\":0,\"disable_digg_stat\":false,\"image_shrink_datas_str\":\"" + IMAGE_SHRINK + "\",\"need_all_video_definition\":false,\"need_mp4_align\":false,\"screen_width_px\":\"900\",\"source\":7,\"use_os_player\":false,\"use_server_dns\":false},\"dr_scene\":\"preload\",\"series_id\":\"" + sid + "\"}";
+        byte[] body = bodyStr.getBytes(StandardCharsets.UTF_8);
+        HongguoV5.Signed signed = HongguoV5.signPlayback(DETAIL_URL, values, body, now);
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(signed.url))
+            .timeout(Duration.ofSeconds(10))
+            .header("User-Agent", TAB_UA)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .header("x-ss-stub", HongguoV5.hexText(HongguoV5.md5(body)).toUpperCase());
+        for (Map.Entry<String, String> e : signed.headers.entrySet()) {
+            b.header(e.getKey(), e.getValue());
+        }
+        HttpResponse<byte[]> resp = HTTP.send(b.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofByteArray());
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IOException("HTTP " + resp.statusCode());
+        }
+        return new String(gunzip(resp.body()), StandardCharsets.UTF_8);
+    }
+
+    static String fetchDetailWithRetry(String sid) throws Exception {
+        DeviceSlot slot;
+        synchronized (LOCK) {
+            if (activeSlot == null || (!activeSlot.isDefault && activeSlot.uses >= 20)) {
+                sleepGap(lastRegisterAt, 2000);
+                lastRegisterAt = System.currentTimeMillis();
+                try {
+                    activeSlot = new DeviceSlot(register(), 0, false);
+                } catch (Exception e) {
+                    activeSlot = new DeviceSlot(DEFAULT_DEVICE, 0, true);
+                }
+            }
+            slot = activeSlot;
+        }
+        try {
+            String text = fetchSeriesDetail(sid, slot.dev);
+            if (text != null && text.contains("\"video_list\"")) {
+                if (!slot.isDefault) {
+                    synchronized (LOCK) { slot.uses++; }
+                }
+                return text;
+            }
+        } catch (Exception ignored) {}
+        synchronized (LOCK) {
+            sleepGap(lastRegisterAt, 2000);
+            lastRegisterAt = System.currentTimeMillis();
+            DeviceSlot fresh = new DeviceSlot(register(), 0, false);
+            activeSlot = fresh;
+            String text = fetchSeriesDetail(sid, fresh.dev);
+            if (text != null && text.contains("\"video_list\"")) {
+                fresh.uses++;
+                return text;
+            }
+            throw new IOException("empty response from multi_video_detail");
+        }
+    }
+
+    static LinkedHashMap<String, String> buildOfficialQuery(String[] dev) {
         LinkedHashMap<String, String> values = new LinkedHashMap<>();
         values.put("device_platform", "android");
         values.put("os", "android");
@@ -219,6 +280,12 @@ public class V5Signer {
         if (dev.length > 3 && dev[3] != null && !dev[3].isEmpty()) {
             values.put("klink_egdi", dev[3]);
         }
+        return values;
+    }
+
+    static String fetchVideoTabModel(String vid, String[] dev, String tabUrl) throws Exception {
+        long now = System.currentTimeMillis();
+        LinkedHashMap<String, String> values = buildOfficialQuery(dev);
         values.put("video_id", vid);
         values.put("video_id_type", "0");
         values.put("device_level", "1");
@@ -377,6 +444,28 @@ public class V5Signer {
                 }
                 if (!vid.matches("[0-9]{1,30}")) throw new IllegalArgumentException("invalid vid");
                 out = fetchWithRetry(vid).getBytes(StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                status = 502;
+                String msg = String.valueOf(e.getMessage()).replace("\"", "'");
+                out = ("{\"error\":\"" + msg + "\"}").getBytes(StandardCharsets.UTF_8);
+            }
+            ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+            ex.sendResponseHeaders(status, out.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(out); }
+        });
+        server.createContext("/detail", (HttpExchange ex) -> {
+            byte[] out;
+            int status = 200;
+            try {
+                String q = ex.getRequestURI().getRawQuery();
+                String sid = "";
+                if (q != null) {
+                    for (String p : q.split("&")) {
+                        if (p.startsWith("sid=")) sid = URLDecoder.decode(p.substring(4), StandardCharsets.UTF_8);
+                    }
+                }
+                if (!sid.matches("[0-9]{1,30}")) throw new IllegalArgumentException("invalid sid");
+                out = fetchDetailWithRetry(sid).getBytes(StandardCharsets.UTF_8);
             } catch (Exception e) {
                 status = 502;
                 String msg = String.valueOf(e.getMessage()).replace("\"", "'");
