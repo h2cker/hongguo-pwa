@@ -33,11 +33,21 @@
     /* Stage */
     #stage {
       position: fixed; inset: 0;
-      width: 100%; height: 100%; background: #000;
+      width: 100%; height: 100dvh; min-height: 100%; background: #000;
       overflow: hidden; touch-action: pan-x;
     }
+    #ambientBg {
+      position: absolute; inset: 0; z-index: 0; pointer-events: none;
+      background-size: cover; background-position: center; background-color: #08080b;
+      filter: blur(36px) brightness(0.32) saturate(1.25); transform: scale(1.16);
+      opacity: 0.92; transition: background-image 0.3s ease;
+    }
     #player {
-      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: #000;
+      position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%;
+      object-fit: contain; object-position: center center; display: block; background: transparent;
+    }
+    @media (max-aspect-ratio: 9/17) {
+      #player { object-position: center 38%; }
     }
 
     /* Poster & Big Play */
@@ -452,6 +462,7 @@
 </head>
 <body>
   <div id="stage">
+    <div id="ambientBg"></div>
     <video id="player" playsinline webkit-playsinline autopictureinpicture preload="auto"></video>
     <div id="loadingCover"></div>
     <div id="topLoader"></div>
@@ -663,10 +674,13 @@
     const loadingCover = document.getElementById("loadingCover");
     const topLoader = document.getElementById("topLoader");
     const loadingText = document.getElementById("loadingText");
+    const ambientBg = document.getElementById("ambientBg");
     let hasFirstFrame = false;
     function setLoading(active, text, coverUrl) {
       if (coverUrl !== undefined) {
-        loadingCover.style.backgroundImage = coverUrl ? `url("${String(coverUrl).replace(/"/g, '\\"')}")` : "none";
+        const safeBg = coverUrl ? `url("${String(coverUrl).replace(/"/g, '\\"')}")` : "none";
+        loadingCover.style.backgroundImage = safeBg;
+        if (ambientBg) ambientBg.style.backgroundImage = safeBg;
       }
       if (active) {
         if (text) loadingText.textContent = text;
@@ -1610,7 +1624,9 @@
         if (v !== player) return;
         applySpeed();
         durTimeEl.textContent = fmtTime(v.duration);
-        v.style.objectFit = v.videoWidth > v.videoHeight ? "contain" : state.fit;
+        const isLandscape = v.videoWidth > v.videoHeight;
+        v.style.objectFit = isLandscape ? "contain" : state.fit;
+        v.style.objectPosition = isLandscape ? "center center" : "";
         if (state.pendingSeekSec > 0 && v.duration > state.pendingSeekSec + 2) {
           v.currentTime = state.pendingSeekSec;
           state.pendingSeekSec = 0;
