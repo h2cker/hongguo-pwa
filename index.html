@@ -36,6 +36,11 @@
       width: 100%; background: #000;
       overflow: hidden; touch-action: pan-x;
     }
+    @media all and (display-mode: standalone) {
+      html, body, #stage {
+        height: 100lvh !important;
+      }
+    }
     #ambientBg {
       position: absolute; inset: 0; z-index: 0; pointer-events: none;
       background-size: cover; background-position: center; background-color: #08080b;
@@ -753,7 +758,18 @@
 
     function syncViewportHeight() {
       window.scrollTo(0, 0);
+      const isStandalone = window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+      const stg = document.getElementById("stage");
       const h = Math.max(window.innerHeight || 0, (window.visualViewport && window.visualViewport.height) || 0);
+      if (isStandalone && stg && window.screen && window.screen.height > 0) {
+        const sameOrient = (window.innerHeight >= window.innerWidth) === (window.screen.height >= window.screen.width);
+        const curH = stg.getBoundingClientRect().height;
+        if (sameOrient && curH > 0 && curH < window.screen.height - 2) {
+          stg.style.height = window.screen.height + "px";
+          document.documentElement.style.height = window.screen.height + "px";
+          document.body.style.height = window.screen.height + "px";
+        }
+      }
       if (h > 0) document.documentElement.style.setProperty("--app-h", Math.ceil(h) + "px");
     }
     syncViewportHeight();
