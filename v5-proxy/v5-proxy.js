@@ -186,7 +186,8 @@ function setPlayCache(videoId, entry) {
 function getPlayCache(videoId, preferredQuality = '') {
   const cached = playInfoCache.get(videoId);
   if (!cached) return null;
-  if (Date.now() - cached.ts >= PLAY_TTL_MS) {
+  const expiresAt = cached.expiresAt || (cached.ts + PLAY_TTL_MS);
+  if (Date.now() >= expiresAt) {
     playInfoCache.delete(videoId);
     return null;
   }
@@ -283,7 +284,11 @@ async function resolvePlayInfoV5(videoId, preferredQuality = '') {
     return { name: q.name, url: `/v5media/${token}`, width: q.width, height: q.height };
   });
 
-  const result = { videoId, qualities };
+  const expireSec = Number(model.url_expire || 0);
+  const expiresAt = expireSec > (Date.now() / 1000) + 180
+    ? Math.min(expireSec * 1000 - 120 * 1000, Date.now() + 2 * 3600 * 1000)
+    : Date.now() + PLAY_TTL_MS;
+  const result = { videoId, qualities, expiresAt };
 
   // Eagerly start downloading & decrypting the user's preferred quality (or highest)
   const eagerQ = qualities.find(q => q.name === preferredQuality) || qualities[qualities.length - 1];
@@ -814,7 +819,9 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
         const v5Data = await resolvePlayInfoV5(videoId, preferredQuality);
         v5FailStreak = 0;
         v5CooldownUntil = 0;
-        const entry = { data: v5Data, source: 'v5', ts: Date.now() };
+        const expiresAt = v5Data.expiresAt || (Date.now() + PLAY_TTL_MS);
+        delete v5Data.expiresAt;
+        const entry = { data: v5Data, source: 'v5', ts: Date.now(), expiresAt };
         setPlayCache(videoId, entry);
         return entry;
       } catch (v5Err) {

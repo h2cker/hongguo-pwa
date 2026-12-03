@@ -1119,7 +1119,7 @@
       return qs.find(q => q.name === state.quality) || qs.find(q => q.name === "720p") || qs[qs.length - 1];
     }
 
-    const PLAY_CACHE_TTL_MS = 10 * 60 * 1000;
+    const PLAY_CACHE_TTL_MS = 30 * 60 * 1000;
     function getCachedPlayInfo(cacheKey) {
       const entry = state.playCache.get(cacheKey);
       if (!entry) return null;
@@ -1847,6 +1847,7 @@
       vLastDy = 0;
     }
     stage.addEventListener("touchstart", (e) => {
+      if (e.touches && e.touches.length > 1) { resetTouchState(); return; }
       if (state.screenLocked) {
         touchStartY = e.touches[0].clientY;
         touchStartX = e.touches[0].clientX;
@@ -1873,6 +1874,8 @@
     }, { passive: true });
     stage.addEventListener("touchmove", (e) => {
       if (!touchStartY) return;
+      if (e.touches && e.touches.length > 1) { resetTouchState(); return; }
+      if (state.longPressing) return;
       const dx = e.touches[0].clientX - touchStartX;
       const dy = e.touches[0].clientY - touchStartY;
       if (Math.abs(dy) > 12 || Math.abs(dx) > 12) {
@@ -1880,7 +1883,7 @@
         clearTimeout(pressTimer);
       }
       if (state.screenLocked) return;
-      if (!vDragging && !state.longPressing && player.duration && (hSeeking || (Math.abs(dx) > 22 && Math.abs(dx) > Math.abs(dy) * 1.4))) {
+      if (!vDragging && player.duration && (hSeeking || (Math.abs(dx) > 22 && Math.abs(dx) > Math.abs(dy) * 1.4))) {
         if (!hSeeking) {
           hSeeking = true;
           hStartSec = player.currentTime || 0;
@@ -1889,7 +1892,7 @@
         hTargetSec = Math.max(0, Math.min(player.duration, hStartSec + deltaSec));
         seekHud.textContent = `${fmtTime(hTargetSec)} / ${fmtTime(player.duration)}`;
         seekHud.classList.add("show");
-      } else if (!hSeeking && !state.longPressing && (vDragging || (Math.abs(dy) > 16 && Math.abs(dy) > Math.abs(dx) * 1.25))) {
+      } else if (!hSeeking && (vDragging || (Math.abs(dy) > 16 && Math.abs(dy) > Math.abs(dx) * 1.25))) {
         vDragging = true;
         vLastDy = dy;
         setSwipeOffset(Math.max(-140, Math.min(140, dy * 0.42)), false);
@@ -1910,7 +1913,9 @@
       if (hSeeking) {
         hSeeking = false;
         seekHud.classList.remove("show");
-        if (player.duration) player.currentTime = hTargetSec;
+        if (player.duration && Math.abs(hTargetSec - hStartSec) >= 0.5) {
+          player.currentTime = hTargetSec;
+        }
         touchStartY = 0;
         return;
       }
