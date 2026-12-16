@@ -738,10 +738,14 @@ async function resolveSeriesDetailUnified(sid) {
   }
   let data;
   try {
-    data = await callUpstreamSeriesDetail(sid);
-  } catch (err) {
-    console.warn(`[SeriesDetail] upstream failed for ${sid}: ${err.message}; trying v5 detail fallback`);
-    data = await fetchSeriesDetailV5(sid);
+    // Race ShortDramaCat and V5 detail concurrently so 110001 errors add zero delay
+    data = await Promise.any([
+      callUpstreamSeriesDetail(sid),
+      fetchSeriesDetailV5(sid),
+    ]);
+  } catch (aggErr) {
+    const errs = (aggErr && aggErr.errors) || [aggErr];
+    throw new Error(errs.map((e) => (e && e.message) || e).join('; ') || '获取剧集详情失败');
   }
   const respObj = { ok: true, data };
   const buf = Buffer.from(JSON.stringify(respObj), 'utf8');
@@ -816,7 +820,14 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
   if (playInfoInFlight.has(videoId)) return playInfoInFlight.get(videoId);
 
   const p = (async () => {
-    if (Date.now() >= v5CooldownUntil) {
+    const trySdc = async () => {
+      const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
+      const entry = { data: upstreamData, source: 'sdc-fallback', ts: Date.now() };
+      setPlayCache(videoId, entry);
+      return entry;
+    };
+    const tryV5 = async () => {
+      if (Date.now() < v5CooldownUntil) throw new Error('v5 cooldown');
       try {
         const v5Data = await resolvePlayInfoV5(videoId, preferredQuality);
         v5FailStreak = 0;
@@ -828,28 +839,27 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
         return entry;
       } catch (v5Err) {
         const v5Msg = String((v5Err && v5Err.message) || v5Err || '');
-        if (v5Msg.includes('bytevc2')) throw v5Err;
-        v5FailStreak++;
-        if (v5FailStreak >= 2) {
-          const idx = Math.min(v5FailStreak - 2, V5_BACKOFF_MS.length - 1);
-          v5CooldownUntil = Date.now() + V5_BACKOFF_MS[idx];
+        if (!v5Msg.includes('bytevc2')) {
+          v5FailStreak++;
+          if (v5FailStreak >= 2) {
+            const idx = Math.min(v5FailStreak - 2, V5_BACKOFF_MS.length - 1);
+            v5CooldownUntil = Date.now() + V5_BACKOFF_MS[idx];
+          }
         }
+        throw v5Err;
       }
-    }
+    };
+
     try {
-      const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
-      const entry = { data: upstreamData, source: 'sdc-fallback', ts: Date.now() };
-      setPlayCache(videoId, entry);
-      return entry;
-    } catch (err1) {
-      const m1 = String((err1 && err1.message) || err1 || '');
-      if (m1.includes('bytevc2')) throw err1;
-      await new Promise((r) => setTimeout(r, 500));
+      // Race ShortDramaCat (20-160ms when healthy) and V5Signer concurrently
+      return await Promise.any([trySdc(), tryV5()]);
+    } catch (aggErr) {
+      const errs = (aggErr && aggErr.errors) || [aggErr];
+      const bytevc2Err = errs.find((e) => String((e && e.message) || '').includes('bytevc2'));
+      if (bytevc2Err) throw bytevc2Err;
+      await new Promise((r) => setTimeout(r, 400));
       try {
-        const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
-        const entry = { data: upstreamData, source: 'sdc-fallback', ts: Date.now() };
-        setPlayCache(videoId, entry);
-        return entry;
+        return await trySdc();
       } catch (err2) {
         const m2 = String((err2 && err2.message) || err2 || '');
         if (m2.includes('bytevc2')) throw err2;

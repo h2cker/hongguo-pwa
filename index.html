@@ -982,8 +982,16 @@
     }
     function scheduleCloudSync(replace = false) {
       if (!syncKey) return;
-      clearTimeout(syncPushTimer);
-      syncPushTimer = setTimeout(() => pushCloudSync(replace), 2200);
+      if (replace) {
+        clearTimeout(syncPushTimer);
+        syncPushTimer = setTimeout(() => pushCloudSync(true), 800);
+        return;
+      }
+      if (syncPushTimer) return;
+      syncPushTimer = setTimeout(() => {
+        syncPushTimer = 0;
+        pushCloudSync(false);
+      }, 20000);
     }
 
     function updateFavUI() {
