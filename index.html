@@ -2543,6 +2543,18 @@
       }
       const last = Object.values(state.history).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
       if (last && last.id) markFeedSeen(last.id);
+      // Auto-resume last watched drama if user actually watched into it (ep > 1 or > 15s)
+      if (last && last.id && ((last.epIdx || 0) > 0 || (last.posSec || 0) > 15)) {
+        try {
+          setSwipeMode("episode");
+          await openSeries({ id: last.id, title: last.title || "加载中...", cover: last.cover }, [], last.epIdx || 0, last.posSec || 0);
+          toast(`继续播放《${last.title || "上次剧集"}》第${(last.epIdx || 0) + 1}集`);
+          loadFeed(false);
+          return;
+        } catch (e) {
+          if (String(e.message).includes("密码")) return;
+        }
+      }
       setSwipeMode("series");
       loadFeed(true);
     }
