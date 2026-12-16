@@ -807,7 +807,7 @@ function forwardToShortDramaCat(req, res, bodyBuf, cacheMethod = '') {
 
 let v5CooldownUntil = 0;
 let v5FailStreak = 0;
-const V5_BACKOFF_MS = [60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
+const V5_BACKOFF_MS = [15 * 1000, 60 * 1000, 3 * 60 * 1000];
 async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') {
   const cached = getPlayCache(videoId, preferredQuality);
   if (cached) return cached;
@@ -827,9 +827,11 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
       } catch (v5Err) {
         const v5Msg = String((v5Err && v5Err.message) || v5Err || '');
         if (v5Msg.includes('bytevc2')) throw v5Err;
-        const idx = Math.min(v5FailStreak, V5_BACKOFF_MS.length - 1);
-        v5CooldownUntil = Date.now() + V5_BACKOFF_MS[idx];
         v5FailStreak++;
+        if (v5FailStreak >= 2) {
+          const idx = Math.min(v5FailStreak - 2, V5_BACKOFF_MS.length - 1);
+          v5CooldownUntil = Date.now() + V5_BACKOFF_MS[idx];
+        }
       }
     }
     try {

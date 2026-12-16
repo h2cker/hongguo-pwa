@@ -955,8 +955,9 @@
             if (prevSeriesId) markFeedSeen(prevSeriesId);
             state.feed = [];
             state.feedIdx = 0;
-          }
-          if (reset || state.feed.length === 0) {
+            state.cursor = 0;
+            saveFeedCursor(state.tabType, 0);
+          } else if (state.feed.length === 0) {
             state.cursor = getSavedFeedCursor(state.tabType);
           }
           const seenIds = getSeenFeedIds().map(String);
@@ -1005,6 +1006,26 @@
           }
           state.cursor = nextCursor;
           saveFeedCursor(state.tabType, state.cursor);
+
+          // Mix in a random Rank page whenever RecommendTab yields too few unseen dramas
+          if (fresh.length < 6) {
+            const pools = state.tabType === 36
+              ? ["comic_series_hot_rank", "comic_series_hot_play", "comic_series_new_rank"]
+              : ["ranklist_hot_sc", "ranklist_new_sc", "ranklist_recommend_sc"];
+            const pickRank = pools[Math.floor(Math.random() * pools.length)];
+            const randOffset = Math.floor(Math.random() * 5) * 10;
+            const rankRes = await api("Rank", [pickRank, "", JSON.stringify({ offset: randOffset })]).catch(() => null);
+            const rItems = (rankRes && rankRes.items) || [];
+            const seenInFresh = new Set(fresh.map(x => String(x.series.id)));
+            for (const rs of rItems) {
+              if (!rs || !rs.id) continue;
+              const sid = String(rs.id);
+              if (!seenSet.has(sid) && !existingIds.has(sid) && sid !== String(prevSeriesId || "") && !seenInFresh.has(sid)) {
+                seenInFresh.add(sid);
+                fresh.push({ series: rs, episode: null });
+              }
+            }
+          }
 
           // Strictly prefer unseen dramas; only fallback to seenOther if feed would otherwise be completely empty
           let toAdd = shuffleArray(fresh);
@@ -1695,6 +1716,10 @@
         if (v !== player) return;
         clearStallWatch();
         nextHint.classList.remove("show");
+        if (v.duration > 8 && v.currentTime < v.duration - 2.5 && (state.retryCount || 0) < 2) {
+          handlePlayerFailure(v, "意外中断");
+          return;
+        }
         if (state.epIdx + 1 < state.episodes.length && state.swipeMode !== "episode") {
           setSwipeMode("episode");
           toast("已自动连播下一集，滑屏切换为「换集」");
