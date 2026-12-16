@@ -2342,6 +2342,7 @@
 
     // Rank & Category sheet
     let rankCats = [], rankSubs = [], rankId = "ranklist_hot_sc", rankFilter = "", rankCursor = 0, rankItems = [];
+    let rankCatId = "all", rankSubName = "推荐榜", rankFilterName = "";
     function renderRankFilters(sub) {
       const filtersEl = document.getElementById("rankFilters");
       filtersEl.innerHTML = "";
@@ -2358,6 +2359,7 @@
           filtersEl.querySelectorAll(".lib-tab").forEach(b => b.classList.remove("active"));
           btn.classList.add("active");
           rankFilter = opt.id;
+          rankFilterName = opt.id ? opt.name : "";
           loadRank(false);
         };
         filtersEl.appendChild(btn);
@@ -2375,15 +2377,39 @@
           tabsEl.querySelectorAll(".lib-tab").forEach(b => b.classList.remove("active"));
           btn.classList.add("active");
           rankId = sub.id;
+          rankSubName = sub.name || "";
           rankFilter = "";
+          rankFilterName = "";
           renderRankFilters(sub);
           loadRank(false);
         };
         tabsEl.appendChild(btn);
       });
       rankId = rankSubs[0].id;
+      rankSubName = rankSubs[0].name || "";
       rankFilter = "";
+      rankFilterName = "";
       renderRankFilters(rankSubs[0]);
+    }
+    function getRankFallbackQuery() {
+      if (rankFilterName) {
+        if (rankCatId === "comic_series_rank") return `漫剧 ${rankFilterName}`;
+        if (rankCatId === "ai_playlet") return `AI ${rankFilterName}`;
+        return rankFilterName;
+      }
+      if (rankCatId === "comic_series_rank") return rankSubName.includes("新") ? "漫剧 新" : "漫剧";
+      if (rankCatId === "ai_playlet") return "AI";
+      if (rankCatId === "series_album") return "第一季";
+      const subMap = {
+        "新剧榜": "新剧",
+        "热搜榜": "总裁",
+        "必看榜": "逆袭",
+        "臻果榜": "重生",
+        "收藏榜": "甜宠",
+        "追更榜": "古装",
+        "预约榜": "玄幻",
+      };
+      return subMap[rankSubName] || "";
     }
     async function loadRank(loadMore = false) {
       const list = document.getElementById("rankList");
@@ -2393,7 +2419,18 @@
         list.innerHTML = "<div style='opacity:.6;padding:20px;text-align:center'>加载榜单中...</div>";
       }
       try {
-        const res = await api("Rank", [rankId, rankFilter, rankCursor]);
+        const fbQuery = getRankFallbackQuery();
+        let res = null;
+        // Upstream Rank returns empty for genre filters and repeats the same 4 titles on comic/ai/sub-boards;
+        // use Search for those so every category, sub-board, and genre tag shows genuinely distinct dramas.
+        if (fbQuery && (rankCatId === "comic_series_rank" || rankCatId === "ai_playlet" || rankCatId === "series_album" || !["ranklist_hot_sc", "ranklist_hot_play_sc", "human_hot_sc", "human_hot_play"].includes(rankId) || rankFilter)) {
+          res = await api("Search", [fbQuery, rankCursor]);
+        } else {
+          res = await api("Rank", [rankId, rankFilter, rankCursor]);
+          if ((!res || !Array.isArray(res.items) || !res.items.length) && fbQuery) {
+            res = await api("Search", [fbQuery, rankCursor]);
+          }
+        }
         const items = (res && res.items) || [];
         rankCursor = res.cursor || 0;
         rankItems.push(...items);
@@ -2408,7 +2445,7 @@
         try {
           const panel = await api("RankPanel", []);
           rankCats = (panel || []).filter(c => c.subs && c.subs.length);
-          if (!rankCats.length) rankCats = [{ name: "全部", subs: [{ id: "ranklist_hot_sc", name: "推荐榜" }] }];
+          if (!rankCats.length) rankCats = [{ id: "all", name: "全部", subs: [{ id: "ranklist_hot_sc", name: "推荐榜" }] }];
           const catsEl = document.getElementById("rankCats");
           catsEl.innerHTML = "";
           rankCats.forEach((cat, i) => {
@@ -2418,11 +2455,13 @@
             btn.onclick = () => {
               catsEl.querySelectorAll(".lib-tab").forEach(b => b.classList.remove("active"));
               btn.classList.add("active");
+              rankCatId = cat.id || "all";
               renderRankSubs(cat.subs);
               loadRank(false);
             };
             catsEl.appendChild(btn);
           });
+          rankCatId = rankCats[0].id || "all";
           renderRankSubs(rankCats[0].subs);
         } catch (_) {}
       }
