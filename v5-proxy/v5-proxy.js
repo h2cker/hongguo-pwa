@@ -857,13 +857,19 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
       const errs = (aggErr && aggErr.errors) || [aggErr];
       const bytevc2Err = errs.find((e) => String((e && e.message) || '').includes('bytevc2'));
       if (bytevc2Err) throw bytevc2Err;
-      await new Promise((r) => setTimeout(r, 400));
       try {
         return await trySdc();
       } catch (err2) {
         const m2 = String((err2 && err2.message) || err2 || '');
         if (m2.includes('bytevc2')) throw err2;
-        throw new Error('播放通道繁忙，正在自动恢复，请稍候重试');
+        await new Promise((r) => setTimeout(r, 150));
+        try {
+          return await trySdc();
+        } catch (err3) {
+          const m3 = String((err3 && err3.message) || err3 || '');
+          if (m3.includes('bytevc2')) throw err3;
+          throw new Error('播放通道繁忙，正在自动恢复，请稍候重试');
+        }
       }
     }
   })().finally(() => {

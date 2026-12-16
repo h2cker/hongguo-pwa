@@ -1204,7 +1204,10 @@
       markFeedSeen(s && s.id);
       const eps = s.episodes && s.episodes.length ? s.episodes : (item.episode ? [item.episode] : []);
       const startEp = item.episode ? Math.max(0, eps.findIndex(e => e && e.videoId === item.episode.videoId)) : 0;
-      openSeries(s, eps, startEp);
+      openSeries(s, eps, startEp).catch(err => {
+        setLoading(false);
+        toast("加载剧集失败: " + ((err && err.message) || err || "请重试"));
+      });
       if (idx >= state.feed.length - 2) loadFeed(false);
     }
 
@@ -1383,37 +1386,40 @@
           getPlayInfo(state.series.id, nextEp.videoId).catch(() => { warmInfoKeys.delete(k); });
         }
       }
-      const nextFeed = state.feed[state.feedIdx + 1];
-      if (state.swipeMode === "series" && nextFeed && nextFeed.series && nextFeed.series.id) {
-        if (nextFeed.episode && nextFeed.episode.videoId) {
-          const fk = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${state.quality}`;
-          if (!warmInfoKeys.has(fk)) {
-            warmInfoKeys.add(fk);
-            getPlayInfo(nextFeed.series.id, nextFeed.episode.videoId).catch(() => { warmInfoKeys.delete(fk); });
-          }
-        } else {
-          const dk = `detail:${nextFeed.series.id}`;
-          if (!warmInfoKeys.has(dk)) {
-            warmInfoKeys.add(dk);
-            (async () => {
-              let detail = detailCache.get(nextFeed.series.id)?.data;
-              if (!detail) {
-                detail = await api("SeriesDetail", [nextFeed.series.id]);
-                if (detail && detail.id) {
-                  if (detailCache.size >= 30) detailCache.delete(detailCache.keys().next().value);
-                  detailCache.set(nextFeed.series.id, { data: detail, ts: Date.now() });
+      if (state.swipeMode === "series") {
+        for (const offset of [1, 2]) {
+          const nextFeed = state.feed[state.feedIdx + offset];
+          if (!nextFeed || !nextFeed.series || !nextFeed.series.id) continue;
+          if (nextFeed.episode && nextFeed.episode.videoId) {
+            const fk = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${state.quality}`;
+            if (!warmInfoKeys.has(fk)) {
+              warmInfoKeys.add(fk);
+              getPlayInfo(nextFeed.series.id, nextFeed.episode.videoId).catch(() => { warmInfoKeys.delete(fk); });
+            }
+          } else {
+            const dk = `detail:${nextFeed.series.id}`;
+            if (!warmInfoKeys.has(dk)) {
+              warmInfoKeys.add(dk);
+              (async () => {
+                let detail = detailCache.get(nextFeed.series.id)?.data;
+                if (!detail) {
+                  detail = await api("SeriesDetail", [nextFeed.series.id]);
+                  if (detail && detail.id) {
+                    if (detailCache.size >= 30) detailCache.delete(detailCache.keys().next().value);
+                    detailCache.set(nextFeed.series.id, { data: detail, ts: Date.now() });
+                  }
                 }
-              }
-              const ep0 = detail && detail.episodes && detail.episodes[0];
-              if (ep0 && ep0.videoId) {
-                nextFeed.episode = ep0;
-                const fk = `${nextFeed.series.id}:${ep0.videoId}:${state.quality}`;
-                if (!warmInfoKeys.has(fk)) {
-                  warmInfoKeys.add(fk);
-                  await getPlayInfo(nextFeed.series.id, ep0.videoId);
+                const ep0 = detail && detail.episodes && detail.episodes[0];
+                if (ep0 && ep0.videoId) {
+                  nextFeed.episode = ep0;
+                  const fk = `${nextFeed.series.id}:${ep0.videoId}:${state.quality}`;
+                  if (!warmInfoKeys.has(fk)) {
+                    warmInfoKeys.add(fk);
+                    await getPlayInfo(nextFeed.series.id, ep0.videoId);
+                  }
                 }
-              }
-            })().catch(() => { warmInfoKeys.delete(dk); });
+              })().catch(() => { warmInfoKeys.delete(dk); });
+            }
           }
         }
       }
@@ -1640,12 +1646,13 @@
           URL.revokeObjectURL(prevBlobUrl);
         }
         updateMediaSession(ep, num);
+        warmNextPlayInfo();
 
         if (state.userInteracted) {
           state.pendingAutoPlay = true;
           posterOverlay.classList.remove("show");
           player.play().catch(err => {
-            if (err && (err.name === "AbortError" || player.readyState < 3)) return;
+            if (err && err.name === "AbortError") return;
             setLoading(false);
             posterOverlay.classList.add("show");
           });

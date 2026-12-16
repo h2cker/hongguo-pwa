@@ -9,4 +9,4 @@ WORKDIR /app
 COPY --from=builder /out ./classes
 COPY v5-proxy.js ./
 EXPOSE 9589
-CMD sh -c "java -Xmx128m -cp /app/classes com.veyra.gybeyond.V5Signer & exec node /app/v5-proxy.js"
+CMD sh -c "java -Djava.net.preferIPv4Stack=true -Xmx128m -cp /app/classes com.veyra.gybeyond.V5Signer & exec node /app/v5-proxy.js"
