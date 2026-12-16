@@ -332,6 +332,12 @@
       width: 30px; height: 30px; border-radius: 50%; font-size: 15px; cursor: pointer;
     }
     .sheet-body { overflow-y: auto; -webkit-overflow-scrolling: touch; flex: 1; min-height: 0; }
+    #searchSheet { align-items: flex-start; }
+    #searchSheet .sheet {
+      height: var(--vv-h, 100%); max-height: 100%; border-radius: 0; border-top: none;
+      padding: calc(12px + var(--safe-top)) 16px calc(14px + var(--safe-bottom));
+    }
+    #searchSheet .suggest-list { flex-shrink: 0; max-height: 35vh; overflow-y: auto; }
 
     /* Episode Grid */
     .ep-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
@@ -770,6 +776,8 @@
           document.body.style.height = window.screen.height + "px";
         }
       }
+      const vvH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0;
+      if (vvH > 0) document.documentElement.style.setProperty("--vv-h", Math.floor(vvH) + "px");
       if (h > 0) document.documentElement.style.setProperty("--app-h", Math.ceil(h) + "px");
     }
     syncViewportHeight();
@@ -2289,8 +2297,10 @@
       }, 220);
     });
     async function doSearch(loadMore = false) {
-      const kw = document.getElementById("searchInput").value.trim();
+      const inputEl = document.getElementById("searchInput");
+      const kw = inputEl.value.trim();
       if (!kw) return;
+      inputEl.blur();
       document.getElementById("suggestList").innerHTML = "";
       const list = document.getElementById("searchList");
       if (!loadMore) {
