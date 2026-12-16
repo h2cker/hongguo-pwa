@@ -1384,11 +1384,37 @@
         }
       }
       const nextFeed = state.feed[state.feedIdx + 1];
-      if (!nextEp && state.swipeMode === "series" && nextFeed && nextFeed.series && nextFeed.episode && nextFeed.episode.videoId) {
-        const fk = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${state.quality}`;
-        if (!warmInfoKeys.has(fk)) {
-          warmInfoKeys.add(fk);
-          getPlayInfo(nextFeed.series.id, nextFeed.episode.videoId).catch(() => { warmInfoKeys.delete(fk); });
+      if (state.swipeMode === "series" && nextFeed && nextFeed.series && nextFeed.series.id) {
+        if (nextFeed.episode && nextFeed.episode.videoId) {
+          const fk = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${state.quality}`;
+          if (!warmInfoKeys.has(fk)) {
+            warmInfoKeys.add(fk);
+            getPlayInfo(nextFeed.series.id, nextFeed.episode.videoId).catch(() => { warmInfoKeys.delete(fk); });
+          }
+        } else {
+          const dk = `detail:${nextFeed.series.id}`;
+          if (!warmInfoKeys.has(dk)) {
+            warmInfoKeys.add(dk);
+            (async () => {
+              let detail = detailCache.get(nextFeed.series.id)?.data;
+              if (!detail) {
+                detail = await api("SeriesDetail", [nextFeed.series.id]);
+                if (detail && detail.id) {
+                  if (detailCache.size >= 30) detailCache.delete(detailCache.keys().next().value);
+                  detailCache.set(nextFeed.series.id, { data: detail, ts: Date.now() });
+                }
+              }
+              const ep0 = detail && detail.episodes && detail.episodes[0];
+              if (ep0 && ep0.videoId) {
+                nextFeed.episode = ep0;
+                const fk = `${nextFeed.series.id}:${ep0.videoId}:${state.quality}`;
+                if (!warmInfoKeys.has(fk)) {
+                  warmInfoKeys.add(fk);
+                  await getPlayInfo(nextFeed.series.id, ep0.videoId);
+                }
+              }
+            })().catch(() => { warmInfoKeys.delete(dk); });
+          }
         }
       }
       if (state.episodes.length > 1 && state.epIdx >= state.episodes.length - 2 && state.series) {

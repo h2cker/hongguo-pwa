@@ -477,5 +477,17 @@ public class V5Signer {
         });
         server.start();
         System.out.println("V5Signer listening on 127.0.0.1:" + port);
+        Thread warm = new Thread(() -> {
+            try {
+                synchronized (LOCK) {
+                    if (activeSlot == null) {
+                        lastRegisterAt = System.currentTimeMillis();
+                        activeSlot = new DeviceSlot(register(), 0, false);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }, "v5-warm-register");
+        warm.setDaemon(true);
+        warm.start();
     }
 }
