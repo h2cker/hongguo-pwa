@@ -414,6 +414,22 @@
     .drama-name { font-size: 15px; font-weight: 700; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .drama-sub { font-size: 12px; color: rgba(255,255,255,0.65); margin-bottom: 5px; }
     .drama-desc { font-size: 12px; line-height: 1.4; color: rgba(255,255,255,0.48); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .drama-del {
+      width: 28px; height: 28px; border-radius: 50%; border: none; flex-shrink: 0;
+      background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.65);
+      font-size: 13px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+    }
+    .drama-del:active { background: rgba(254,44,85,0.28); color: #fff; }
+    .sync-bar { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
+    .sync-input {
+      flex: 1; height: 34px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(255,255,255,0.06); color: #fff; padding: 0 11px; font-size: 13px; outline: none;
+    }
+    .sync-btn {
+      height: 34px; padding: 0 12px; border-radius: 10px; border: none;
+      background: rgba(255,255,255,0.14); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .sync-btn.active { background: var(--accent); }
 
     /* Toast */
     #toast {
@@ -646,6 +662,10 @@
       <div class="sheet-head">
         <div class="sheet-title">我的追剧 & 历史</div>
         <button class="sheet-close" data-close="libSheet">✕</button>
+      </div>
+      <div class="sync-bar">
+        <input type="text" class="sync-input" id="syncKeyInput" placeholder="多端同步口令（选填，3-32位字母数字）" maxlength="32" />
+        <button class="sync-btn" id="btnSyncBind">绑定同步</button>
       </div>
       <div class="lib-tabs">
         <button class="lib-tab active" data-lib="all">全部</button>
@@ -884,6 +904,86 @@
         state.favorites[s.id].updatedAt = Date.now();
         localStorage.setItem("hg_favs", JSON.stringify(state.favorites));
       }
+      scheduleCloudSync();
+    }
+
+    let syncKey = localStorage.getItem("hg_sync_key") || "";
+    let syncPushTimer = 0;
+    function mergeLocalAndCloud(localMap, cloudMap, maxCount = 50) {
+      const out = {};
+      const apply = (src) => {
+        if (!src || typeof src !== "object") return;
+        for (const [k, v] of Object.entries(src)) {
+          if (!v || !k) continue;
+          if (!out[k] || Number(v.updatedAt || 0) >= Number(out[k].updatedAt || 0)) out[k] = v;
+        }
+      };
+      apply(localMap);
+      apply(cloudMap);
+      const keys = Object.keys(out).sort((a, b) => Number(out[b].updatedAt || 0) - Number(out[a].updatedAt || 0));
+      if (keys.length > maxCount) keys.slice(maxCount).forEach(k => delete out[k]);
+      return out;
+    }
+    function updateSyncUi() {
+      const inp = document.getElementById("syncKeyInput");
+      const btn = document.getElementById("btnSyncBind");
+      if (!inp || !btn) return;
+      if (syncKey) {
+        inp.value = syncKey;
+        btn.textContent = "立即同步";
+        btn.classList.add("active");
+      } else {
+        btn.textContent = "绑定同步";
+        btn.classList.remove("active");
+      }
+    }
+    async function pullCloudSync(timeoutMs = 2000) {
+      if (!syncKey) return false;
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(`/api/sync?key=${encodeURIComponent(syncKey)}`, { signal: ctrl.signal, cache: "no-store" });
+        if (!res.ok) return false;
+        const json = await res.json();
+        const remote = json && json.data;
+        if (remote) {
+          state.favorites = mergeLocalAndCloud(state.favorites, remote.favorites, 100);
+          state.history = mergeLocalAndCloud(state.history, remote.history, 50);
+          localStorage.setItem("hg_favs", JSON.stringify(state.favorites));
+          localStorage.setItem("hg_hist", JSON.stringify(state.history));
+          updateFavUI();
+          if (document.getElementById("libSheet").classList.contains("open")) renderLibrary();
+        }
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        clearTimeout(t);
+      }
+    }
+    async function pushCloudSync(replace = false) {
+      if (!syncKey) return;
+      try {
+        const res = await fetch(`/api/sync?key=${encodeURIComponent(syncKey)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          keepalive: true,
+          body: JSON.stringify({ favorites: state.favorites, history: state.history, replace }),
+        });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json && json.data && !replace) {
+          state.favorites = mergeLocalAndCloud(state.favorites, json.data.favorites, 100);
+          state.history = mergeLocalAndCloud(state.history, json.data.history, 50);
+          localStorage.setItem("hg_favs", JSON.stringify(state.favorites));
+          localStorage.setItem("hg_hist", JSON.stringify(state.history));
+        }
+      } catch (_) {}
+    }
+    function scheduleCloudSync(replace = false) {
+      if (!syncKey) return;
+      clearTimeout(syncPushTimer);
+      syncPushTimer = setTimeout(() => pushCloudSync(replace), 2200);
     }
 
     function updateFavUI() {
@@ -2486,8 +2586,32 @@
       renderDramaList(list, items, "libSheet", true);
     }
     document.getElementById("btnLibrary").addEventListener("click", () => {
+      updateSyncUi();
       renderLibrary();
       openSheet("libSheet");
+      if (syncKey) pullCloudSync(3000);
+    });
+    document.getElementById("btnSyncBind").addEventListener("click", async () => {
+      const val = document.getElementById("syncKeyInput").value.trim();
+      if (!val) {
+        syncKey = "";
+        localStorage.removeItem("hg_sync_key");
+        updateSyncUi();
+        toast("已关闭多端同步，仅本地保存");
+        return;
+      }
+      if (!/^[a-zA-Z0-9_-]{3,32}$/.test(val)) {
+        toast("口令需为 3-32 位字母、数字、_ 或 -");
+        return;
+      }
+      syncKey = val;
+      localStorage.setItem("hg_sync_key", syncKey);
+      updateSyncUi();
+      toast("正在同步...");
+      await pullCloudSync(4000);
+      await pushCloudSync(false);
+      renderLibrary();
+      toast("多端同步完成");
     });
     document.querySelectorAll(".lib-tab[data-lib]").forEach(tab => {
       tab.addEventListener("click", () => {
@@ -2500,6 +2624,7 @@
     document.getElementById("btnClearHist").addEventListener("click", () => {
       state.history = {};
       localStorage.setItem("hg_hist", "{}");
+      scheduleCloudSync(true);
       renderLibrary();
       toast("已清空观看历史");
     });
@@ -2523,7 +2648,32 @@
             <div class="drama-sub">${item._tag ? escHtml(item._tag) + " · " : ""}${item.episodeCount || 0}集 ${item.heat ? "· " + escHtml(item.heat) : ""} ${isLocal ? "· 看到第" + ((item.epIdx || 0) + 1) + "集" : ""}</div>
             <div class="drama-desc">${escHtml(item.intro)}</div>
           </div>
+          ${isLocal ? '<button class="drama-del" type="button" aria-label="删除">✕</button>' : ""}
         `;
+        if (isLocal) {
+          const delBtn = card.querySelector(".drama-del");
+          if (delBtn) {
+            delBtn.onclick = (e) => {
+              e.stopPropagation();
+              if (state.libTab === "fav") {
+                delete state.favorites[item.id];
+                localStorage.setItem("hg_favs", JSON.stringify(state.favorites));
+                updateFavUI();
+              } else {
+                delete state.history[item.id];
+                localStorage.setItem("hg_hist", JSON.stringify(state.history));
+                if (state.libTab === "all" && state.favorites[item.id]) {
+                  delete state.favorites[item.id];
+                  localStorage.setItem("hg_favs", JSON.stringify(state.favorites));
+                  updateFavUI();
+                }
+              }
+              scheduleCloudSync(true);
+              renderLibrary();
+              toast("已移除记录");
+            };
+          }
+        }
         card.onclick = async () => {
           state.userInteracted = true;
           setSwipeMode("episode");
@@ -2553,16 +2703,20 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && player && !isNaN(player.currentTime)) {
         saveHistory(player.currentTime);
+        pushCloudSync(false);
       }
     });
     window.addEventListener("pagehide", () => {
       if (player && !isNaN(player.currentTime)) {
         saveHistory(player.currentTime);
+        pushCloudSync(false);
       }
     });
 
-    // Boot (support ?s=seriesId&ep=1 direct share link; otherwise start fresh random feed)
+    // Boot (support ?s=seriesId&ep=1 direct share link; otherwise auto-resume or start fresh random feed)
     async function boot() {
+      updateSyncUi();
+      if (syncKey) await pullCloudSync(1500);
       const params = new URLSearchParams(location.search);
       const sid = params.get("s");
       const hasEpParam = params.has("ep");

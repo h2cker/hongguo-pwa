@@ -11,6 +11,7 @@ const PORT = parseInt(process.env.PROXY_PORT || '9589', 10);
 const SIGNER_URL = process.env.SIGNER_URL || 'http://127.0.0.1:9590';
 const UPSTREAM_API = process.env.UPSTREAM_API || 'http://shortdramacat:9587';
 const CACHE_DIR = process.env.CACHE_DIR || '/tmp/v5cache';
+const SYNC_DIR = process.env.SYNC_DIR || '/tmp/v5sync';
 const MAX_CACHE_FILES = 120;
 const PLAY_TTL_MS = 10 * 60 * 1000;
 const STATIC_RPC_TTL_MS = 5 * 60 * 1000;
@@ -23,6 +24,7 @@ const KDF_CONSTANTS = Buffer.from(
 );
 
 fs.mkdirSync(CACHE_DIR, { recursive: true });
+fs.mkdirSync(SYNC_DIR, { recursive: true });
 try {
   for (const f of fs.readdirSync(CACHE_DIR)) {
     if (f.endsWith('.raw') || f.endsWith('.tmp.mp4')) fs.unlinkSync(path.join(CACHE_DIR, f));
@@ -862,8 +864,71 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
   return p;
 }
 
+function mergeSyncRecords(baseMap, incMap, maxEntries = 80) {
+  const out = {};
+  const addFrom = (src) => {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) return;
+    for (const [k, v] of Object.entries(src)) {
+      if (!v || typeof v !== 'object' || !k) continue;
+      const cur = out[k];
+      if (!cur || Number(v.updatedAt || 0) >= Number(cur.updatedAt || 0)) out[k] = v;
+    }
+  };
+  addFrom(baseMap);
+  addFrom(incMap);
+  const keys = Object.keys(out).sort((a, b) => Number(out[b].updatedAt || 0) - Number(out[a].updatedAt || 0));
+  if (keys.length > maxEntries) keys.slice(maxEntries).forEach((k) => delete out[k]);
+  return out;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
+    if (req.url.startsWith('/api/sync')) {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const rawKey = String(u.searchParams.get('key') || '').trim();
+      if (!/^[a-zA-Z0-9_-]{3,32}$/.test(rawKey)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: '口令需为 3-32 位字母、数字、_ 或 -' }));
+        return;
+      }
+      const syncFile = path.join(SYNC_DIR, `${rawKey}.json`);
+      let existing = null;
+      if (fs.existsSync(syncFile)) {
+        try { existing = JSON.parse(fs.readFileSync(syncFile, 'utf8')); } catch (_) {}
+      }
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, data: existing }));
+        return;
+      }
+      if (req.method === 'POST') {
+        const chunks = [];
+        let totalBytes = 0;
+        for await (const c of req) {
+          totalBytes += c.length;
+          if (totalBytes > 512 * 1024) {
+            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'sync payload too large' }));
+            return;
+          }
+          chunks.push(c);
+        }
+        const incoming = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        const merged = incoming && incoming.replace === true
+          ? { favorites: incoming.favorites || {}, history: incoming.history || {}, updatedAt: Date.now() }
+          : {
+              favorites: mergeSyncRecords(existing && existing.favorites, incoming && incoming.favorites, 100),
+              history: mergeSyncRecords(existing && existing.history, incoming && incoming.history, 60),
+              updatedAt: Date.now(),
+            };
+        const tmpFile = `${syncFile}.tmp.${Date.now()}`;
+        fs.writeFileSync(tmpFile, JSON.stringify(merged), 'utf8');
+        fs.renameSync(tmpFile, syncFile);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, data: merged }));
+        return;
+      }
+    }
     if (req.url === '/api/call' && req.method === 'POST') {
       const chunks = [];
       for await (const c of req) chunks.push(c);
