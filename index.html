@@ -246,9 +246,13 @@
       text-shadow: 0 1px 2px rgba(0,0,0,0.85); margin-bottom: 8px;
     }
     .series-intro.expanded { -webkit-line-clamp: unset; }
-    .quick-pills { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .quick-pills {
+      display: flex; gap: 8px; align-items: center; flex-wrap: nowrap;
+      overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    }
+    .quick-pills::-webkit-scrollbar { display: none; }
     .q-pill {
-      height: 26px; padding: 0 10px; border-radius: 13px;
+      height: 26px; padding: 0 10px; border-radius: 13px; flex-shrink: 0;
       background: rgba(255,255,255,0.12); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
       border: 1px solid rgba(255,255,255,0.12); color: rgba(255,255,255,0.92);
       font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
@@ -333,6 +337,7 @@
     }
     .sheet-body { overflow-y: auto; -webkit-overflow-scrolling: touch; flex: 1; min-height: 0; }
     #searchSheet { align-items: flex-start; }
+    #searchSheet .sheet-grabber { display: none; }
     #searchSheet .sheet {
       height: var(--vv-h, 100%); max-height: 100%; border-radius: 0; border-top: none;
       padding: calc(12px + var(--safe-top)) 16px calc(14px + var(--safe-bottom));
@@ -1015,17 +1020,28 @@
           state.cursor = nextCursor;
           saveFeedCursor(state.tabType, state.cursor);
 
-          // Mix in a random Rank page whenever RecommendTab yields too few unseen dramas
-          if (fresh.length < 6) {
+          // Mix in a random Search keyword + Rank pool whenever resetting or RecommendTab yields too few unseen dramas
+          if (reset || fresh.length < 6) {
+            const kwPool = state.tabType === 36
+              ? ["漫剧", "修仙", "系统", "玄幻", "逆袭", "末世"]
+              : ["重生", "逆袭", "总裁", "甜宠", "古装", "战神", "都市", "年代", "玄幻", "复仇", "修仙", "神医", "豪门", "穿越", "团宠", "悬疑"];
+            const kw = kwPool[Math.floor(Math.random() * kwPool.length)];
+            let sRes = await api("Search", [kw, 0]).catch(() => null);
+            if (sRes && sRes.hasMore && sRes.cursor && Math.random() < 0.65) {
+              const sRes2 = await api("Search", [kw, sRes.cursor]).catch(() => null);
+              if (sRes2 && Array.isArray(sRes2.items) && sRes2.items.length) sRes = sRes2;
+            }
             const pools = state.tabType === 36
-              ? ["comic_series_hot_rank", "comic_series_hot_play", "comic_series_new_rank"]
-              : ["ranklist_hot_sc", "ranklist_new_sc", "ranklist_recommend_sc"];
+              ? ["comic_series_hot_rank", "comic_series_hot_play"]
+              : ["ranklist_hot_sc", "ranklist_recommend_sc"];
             const pickRank = pools[Math.floor(Math.random() * pools.length)];
-            const randOffset = Math.floor(Math.random() * 5) * 10;
-            const rankRes = await api("Rank", [pickRank, "", JSON.stringify({ offset: randOffset })]).catch(() => null);
-            const rItems = (rankRes && rankRes.items) || [];
+            const rankRes = fresh.length < 4 ? await api("Rank", [pickRank, "", 0]).catch(() => null) : null;
+            const extraList = [
+              ...((sRes && sRes.items) || []),
+              ...((rankRes && rankRes.items) || []),
+            ];
             const seenInFresh = new Set(fresh.map(x => String(x.series.id)));
-            for (const rs of rItems) {
+            for (const rs of extraList) {
               if (!rs || !rs.id) continue;
               const sid = String(rs.id);
               if (!seenSet.has(sid) && !existingIds.has(sid) && sid !== String(prevSeriesId || "") && !seenInFresh.has(sid)) {
