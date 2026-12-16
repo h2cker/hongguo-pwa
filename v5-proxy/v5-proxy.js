@@ -857,20 +857,19 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
       const errs = (aggErr && aggErr.errors) || [aggErr];
       const bytevc2Err = errs.find((e) => String((e && e.message) || '').includes('bytevc2'));
       if (bytevc2Err) throw bytevc2Err;
-      try {
-        return await trySdc();
-      } catch (err2) {
-        const m2 = String((err2 && err2.message) || err2 || '');
-        if (m2.includes('bytevc2')) throw err2;
-        await new Promise((r) => setTimeout(r, 150));
+      const errMsgs = errs.map((e) => String((e && e.message) || e || ''));
+      const cooldownMsg = errMsgs.find((m) => m.includes('暂无可切换') || m.includes('秒后可注册') || m.includes('冷却'));
+      if (cooldownMsg) throw new Error(cooldownMsg);
+      const rotated = errMsgs.some((m) => m.includes('已自动切换设备身份'));
+      if (rotated) {
         try {
           return await trySdc();
-        } catch (err3) {
-          const m3 = String((err3 && err3.message) || err3 || '');
-          if (m3.includes('bytevc2')) throw err3;
-          throw new Error('播放通道繁忙，正在自动恢复，请稍候重试');
+        } catch (err2) {
+          const m2 = String((err2 && err2.message) || err2 || '');
+          if (m2.includes('bytevc2') || m2.includes('暂无可切换') || m2.includes('秒后可注册')) throw err2;
         }
       }
+      throw new Error('播放通道繁忙，正在自动恢复，请稍候重试');
     }
   })().finally(() => {
     playInfoInFlight.delete(videoId);
