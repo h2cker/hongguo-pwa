@@ -9,13 +9,31 @@ services:
     volumes:
       - ./data:/data
 
+  shortdramacat-2:
+    image: local/shortdramacat:latest
+    container_name: shortdramacat-2
+    restart: unless-stopped
+    volumes:
+      - ./data-2:/data
+
+  shortdramacat-3:
+    image: local/shortdramacat:latest
+    container_name: shortdramacat-3
+    restart: unless-stopped
+    volumes:
+      - ./data-3:/data
+
   v5-proxy:
     build: ./v5-proxy
     image: local/shortdramacat-v5:latest
     container_name: shortdramacat-v5
     restart: unless-stopped
+    environment:
+      - UPSTREAM_APIS=http://shortdramacat:9587,http://shortdramacat-2:9587,http://shortdramacat-3:9587
     depends_on:
       - shortdramacat
+      - shortdramacat-2
+      - shortdramacat-3
 
   ios-web:
     image: nginx:1.28-alpine
@@ -23,6 +41,8 @@ services:
     restart: unless-stopped
     depends_on:
       - shortdramacat
+      - shortdramacat-2
+      - shortdramacat-3
       - v5-proxy
     ports:
       - "9588:80"

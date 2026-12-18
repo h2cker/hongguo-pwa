@@ -1,4 +1,4 @@
-const CACHE = "hg-ios-v24";
+const CACHE = "hg-ios-v25";
 const SHELL = ["/manifest.json"];
 
 self.addEventListener("install", (e) => {
@@ -19,7 +19,7 @@ self.addEventListener("activate", (e) => {
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/") || url.pathname.startsWith("/v5media/")) return;
+  if (e.request.method !== "GET" || url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/") || url.pathname.startsWith("/v5media/") || url.pathname.startsWith("/sdcmedia/")) return;
   if (url.origin !== location.origin) return;
   e.respondWith(
     fetch(e.request, { cache: "no-store" })

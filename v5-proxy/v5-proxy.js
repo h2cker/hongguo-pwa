@@ -10,6 +10,20 @@ const { execFile } = require('child_process');
 const PORT = parseInt(process.env.PROXY_PORT || '9589', 10);
 const SIGNER_URL = process.env.SIGNER_URL || 'http://127.0.0.1:9590';
 const UPSTREAM_API = process.env.UPSTREAM_API || 'http://shortdramacat:9587';
+const UPSTREAM_APIS = (process.env.UPSTREAM_APIS || UPSTREAM_API)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const sdcNodes = UPSTREAM_APIS.map((url, idx) => ({
+  idx,
+  url,
+  cooldownUntil: 0,
+  cooldownMsg: '',
+  loggedIn: false,
+  nickname: '',
+  share: false,
+}));
+let sdcRrIndex = 0;
 const CACHE_DIR = process.env.CACHE_DIR || '/tmp/v5cache';
 const SYNC_DIR = process.env.SYNC_DIR || '/tmp/v5sync';
 const MAX_CACHE_FILES = 120;
@@ -581,10 +595,10 @@ async function ensureMediaFile(token, entry) {
   return p;
 }
 
-function callUpstreamPlayInfo(seriesId, videoId) {
+function callNodeRpc(node, method, args = [], timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
-    const payload = Buffer.from(JSON.stringify({ method: 'PlayInfo', args: [seriesId, videoId] }), 'utf8');
-    const target = new URL('/api/call', UPSTREAM_API);
+    const payload = Buffer.from(JSON.stringify({ method, args }), 'utf8');
+    const target = new URL('/api/call', node.url);
     const req = http.request(
       target,
       {
@@ -597,24 +611,14 @@ function callUpstreamPlayInfo(seriesId, videoId) {
           origin: 'http://127.0.0.1:9587',
           referer: 'http://127.0.0.1:9587/',
         },
-        timeout: 12000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (!parsed || !parsed.ok || !parsed.data || !Array.isArray(parsed.data.qualities) || !parsed.data.qualities.length) {
-              return reject(new Error((parsed && parsed.error) || 'empty upstream qualities'));
-            }
-            const filtered = parsed.data.qualities.filter((q) => {
-              const c = String((q && q.codec) || '').toLowerCase();
-              return !c.includes('bytevc2') && !c.includes('h266') && !c.includes('vvc');
-            });
-            if (!filtered.length) return reject(new Error('该集仅提供 bytevc2 编码，iOS 暂不支持'));
-            parsed.data.qualities = filtered;
-            resolve(parsed.data);
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
           } catch (e) {
             reject(e);
           }
@@ -626,6 +630,114 @@ function callUpstreamPlayInfo(seriesId, videoId) {
     req.on('error', reject);
     req.end(payload);
   });
+}
+
+function updateNodeAccountState(node, statusData) {
+  if (!statusData || typeof statusData !== 'object') return;
+  node.loggedIn = Boolean(statusData.loggedIn);
+  node.share = Boolean(statusData.share);
+  const acc = statusData.account;
+  node.nickname = (acc && typeof acc === 'object')
+    ? String(acc.nickname || acc.name || acc.userName || acc.phone || acc.uid || '已登录账号')
+    : (node.loggedIn ? '已登录账号' : '');
+}
+
+async function refreshAllAccountStatuses() {
+  await Promise.allSettled(
+    sdcNodes.map(async (node) => {
+      try {
+        const res = await callNodeRpc(node, 'AccountStatus', [], 5000);
+        if (res && res.ok && res.data) updateNodeAccountState(node, res.data);
+      } catch (_) {}
+    })
+  );
+  return sdcNodes.map((n) => ({
+    slot: n.idx,
+    loggedIn: n.loggedIn,
+    share: n.share,
+    nickname: n.nickname,
+    cooldownSec: Math.max(0, Math.ceil((n.cooldownUntil - Date.now()) / 1000)),
+  }));
+}
+
+function readJsonBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        req.destroy(new Error('body too large'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function callUpstreamPlayInfo(seriesId, videoId) {
+  const now = Date.now();
+  const len = sdcNodes.length;
+  const start = (sdcRrIndex++) % len;
+  const rotated = [];
+  for (let i = 0; i < len; i++) rotated.push(sdcNodes[(start + i) % len]);
+  const healthyLoggedIn = rotated.filter((n) => now >= n.cooldownUntil && n.loggedIn);
+  const healthyAnon = rotated.filter((n) => now >= n.cooldownUntil && !n.loggedIn);
+  const candidates = [...healthyLoggedIn, ...healthyAnon];
+
+  if (!candidates.length) {
+    const earliest = [...sdcNodes].sort((a, b) => a.cooldownUntil - b.cooldownUntil)[0];
+    throw new Error((earliest && earliest.cooldownMsg) || '播放通道冷却恢复中，请稍候几秒再试');
+  }
+
+  let lastErr = null;
+  for (const node of candidates) {
+    try {
+      const parsed = await callNodeRpc(node, 'PlayInfo', [seriesId, videoId], 12000);
+      if (!parsed || !parsed.ok || !parsed.data || !Array.isArray(parsed.data.qualities) || !parsed.data.qualities.length) {
+        throw new Error((parsed && parsed.error) || 'empty upstream qualities');
+      }
+      const filtered = parsed.data.qualities.filter((q) => {
+        const c = String((q && q.codec) || '').toLowerCase();
+        return !c.includes('bytevc2') && !c.includes('h266') && !c.includes('vvc');
+      });
+      if (!filtered.length) {
+        const bErr = new Error('该集仅提供 bytevc2 编码，iOS 暂不支持');
+        bErr.noFailover = true;
+        throw bErr;
+      }
+      node.cooldownUntil = 0;
+      node.cooldownMsg = '';
+      parsed.data.qualities = filtered.map((q) => ({
+        ...q,
+        url: typeof q.url === 'string' && q.url.startsWith('/media/')
+          ? `/sdcmedia/${node.idx}${q.url}`
+          : q.url,
+      }));
+      return parsed.data;
+    } catch (err) {
+      if (err && err.noFailover) throw err;
+      lastErr = err;
+      const m = String((err && err.message) || err || '');
+      const match = m.match(/预计约\s*(\d+)\s*秒后/);
+      if (match || m.includes('暂无可切换') || m.includes('冷却')) {
+        const sec = match ? parseInt(match[1], 10) : 10;
+        node.cooldownUntil = Date.now() + Math.min(Math.max(sec, 5), 20) * 1000;
+        node.cooldownMsg = m;
+      } else if (m.includes('timeout') || m.includes('ECONNREFUSED')) {
+        node.cooldownUntil = Date.now() + 5000;
+      }
+    }
+  }
+  throw lastErr || new Error('播放通道繁忙，暂时无法获取播放地址');
 }
 
 function fetchSeriesDetailV5(sid) {
@@ -827,25 +939,11 @@ async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) 
 
   const p = (async () => {
     const trySdc = async () => {
-      if (Date.now() < sdcCooldownUntil) {
-        throw new Error(sdcCooldownMsg || '播放通道冷却恢复中，请稍候几秒再试');
-      }
-      try {
-        const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
-        sdcCooldownUntil = 0;
-        sdcCooldownMsg = '';
-        const ts = Date.now();
-        return { data: upstreamData, source: 'sdc-fallback', ts, expiresAt: ts + 25 * 60 * 1000 };
-      } catch (err) {
-        const m = String((err && err.message) || err || '');
-        const match = m.match(/预计约\s*(\d+)\s*秒后/);
-        if (match || m.includes('暂无可切换')) {
-          const sec = match ? parseInt(match[1], 10) : 10;
-          sdcCooldownUntil = Date.now() + Math.min(Math.max(sec, 3), 15) * 1000;
-          sdcCooldownMsg = m;
-        }
-        throw err;
-      }
+      const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
+      sdcCooldownUntil = 0;
+      sdcCooldownMsg = '';
+      const ts = Date.now();
+      return { data: upstreamData, source: 'sdc-fallback', ts, expiresAt: ts + 25 * 60 * 1000 };
     };
     const tryV5 = async () => {
       if (Date.now() < v5CooldownUntil) throw new Error('v5 cooldown');
@@ -894,10 +992,12 @@ async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) 
       const errMsgs = errs.map((e) => String((e && e.message) || e || ''));
       const cooldownMsg = errMsgs.find((m) => m.includes('暂无可切换') || m.includes('秒后可注册') || m.includes('冷却'));
       const failedAt = Date.now();
+      const allCooling = sdcNodes.every((n) => failedAt < n.cooldownUntil);
+      const minNodeCd = allCooling ? Math.min(...sdcNodes.map((n) => n.cooldownUntil)) : 0;
       preloadPausedUntil = failedAt + PRELOAD_PAUSE_MS;
       const error = new Error(cooldownMsg || '播放通道繁忙，暂时无法获取播放地址');
       error.code = 'PLAYINFO_UNAVAILABLE';
-      error.retryAt = Math.max(failedAt + PLAYINFO_RETRY_DELAY_MS, sdcCooldownUntil);
+      error.retryAt = Math.max(failedAt + PLAYINFO_RETRY_DELAY_MS, minNodeCd);
       if (playInfoFailures.size >= 100) playInfoFailures.delete(playInfoFailures.keys().next().value);
       playInfoFailures.set(videoId, error);
       throw error;
@@ -977,6 +1077,84 @@ const server = http.createServer(async (req, res) => {
         return;
       }
     }
+    if (req.url === '/api/accounts' && req.method === 'GET') {
+      const accounts = await refreshAllAccountStatuses();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, accounts }));
+      return;
+    }
+    if (req.url === '/api/accounts/qr/start' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const node = sdcNodes[Number(body.slot) || 0];
+      if (!node) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: '无效账号槽位' }));
+        return;
+      }
+      const r = await callNodeRpc(node, 'AccountQrStart', [], 10000);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(r));
+      return;
+    }
+    if (req.url === '/api/accounts/qr/poll' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const node = sdcNodes[Number(body.slot) || 0];
+      const loginId = String(body.loginId || '');
+      if (!node || !loginId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: '参数错误' }));
+        return;
+      }
+      const r = await callNodeRpc(node, 'AccountQrPoll', [loginId], 10000);
+      const st = r && r.data && String(r.data.status || '');
+      if (r && r.ok && st && st !== 'pending' && st !== 'scanned' && st !== 'expired' && st !== 'cancelled' && st !== 'failed') {
+        try {
+          const acc = await callNodeRpc(node, 'AccountStatus', [], 5000);
+          if (acc && acc.ok && acc.data && acc.data.loggedIn) {
+            await callNodeRpc(node, 'AccountSetShare', [true], 5000).catch(() => {});
+            acc.data.share = true;
+            updateNodeAccountState(node, acc.data);
+            node.cooldownUntil = 0;
+            node.cooldownMsg = '';
+            r.accountStatus = acc.data;
+          }
+        } catch (_) {}
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(r));
+      return;
+    }
+    if (req.url === '/api/accounts/qr/cancel' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const node = sdcNodes[Number(body.slot) || 0];
+      const loginId = String(body.loginId || '');
+      if (!node || !loginId) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      const r = await callNodeRpc(node, 'AccountQrCancel', [loginId], 5000).catch(() => ({ ok: true }));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(r));
+      return;
+    }
+    if (req.url === '/api/accounts/logout' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const node = sdcNodes[Number(body.slot) || 0];
+      if (!node) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: '无效账号槽位' }));
+        return;
+      }
+      const r = await callNodeRpc(node, 'AccountLogout', [], 8000);
+      node.loggedIn = false;
+      node.share = false;
+      node.nickname = '';
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(r));
+      return;
+    }
+
     if (req.url === '/api/call' && req.method === 'POST') {
       const chunks = [];
       for await (const c of req) chunks.push(c);
@@ -1032,6 +1210,40 @@ const server = http.createServer(async (req, res) => {
         }
       }
       return forwardToShortDramaCat(req, res, bodyBuf);
+    }
+
+    const sdcMediaMatch = /^\/sdcmedia\/(\d+)(\/media\/.*)$/.exec(req.url);
+    if (sdcMediaMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      const node = sdcNodes[Number(sdcMediaMatch[1])];
+      if (!node) {
+        res.writeHead(404);
+        res.end('invalid media slot');
+        return;
+      }
+      const target = new URL(sdcMediaMatch[2], node.url);
+      const headers = {
+        host: '127.0.0.1:9587',
+        origin: 'http://127.0.0.1:9587',
+        referer: 'http://127.0.0.1:9587/',
+      };
+      if (req.headers.range) headers.range = req.headers.range;
+      if (req.headers['if-range']) headers['if-range'] = req.headers['if-range'];
+      const proxyReq = http.request(
+        target,
+        { method: req.method, agent: httpAgent, headers, timeout: 180000 },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+          proxyRes.pipe(res);
+        }
+      );
+      req.on('close', () => { if (!proxyReq.destroyed) proxyReq.destroy(); });
+      proxyReq.on('timeout', () => proxyReq.destroy(new Error('media proxy timeout')));
+      proxyReq.on('error', (err) => {
+        if (!res.headersSent) res.writeHead(502);
+        res.end(err.message);
+      });
+      proxyReq.end();
+      return;
     }
 
     if (req.url.startsWith('/v5media/') && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -1106,5 +1318,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`v5-proxy listening on 0.0.0.0:${PORT}`);
+  console.log(`v5-proxy listening on 0.0.0.0:${PORT} (pool=${sdcNodes.length})`);
+  setTimeout(() => { refreshAllAccountStatuses().catch(() => {}); }, 3000);
 });

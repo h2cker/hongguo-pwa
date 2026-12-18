@@ -667,6 +667,7 @@
       <div class="sync-bar">
         <input type="text" class="sync-input" id="syncKeyInput" placeholder="多端同步口令（选填，3-32位字母数字）" maxlength="32" />
         <button class="sync-btn" id="btnSyncBind">绑定同步</button>
+        <button class="sync-btn" id="btnAccounts" style="background:rgba(255,46,99,0.2);color:#ff6b81">家庭账号池</button>
       </div>
       <div class="lib-tabs">
         <button class="lib-tab active" data-lib="all">全部</button>
@@ -676,6 +677,28 @@
       </div>
       <div class="sheet-body">
         <div class="drama-list" id="libList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Family Account Pool Sheet -->
+  <div class="sheet-mask" id="accountSheet">
+    <div class="sheet">
+      <div class="sheet-grabber"></div>
+      <div class="sheet-head">
+        <div class="sheet-title">家庭共享账号池（多号自动轮换）</div>
+        <button class="sheet-close" data-close="accountSheet">✕</button>
+      </div>
+      <div style="font-size:12px;color:rgba(255,255,255,0.62);margin:0 0 10px;line-height:1.5">
+        每个家庭成员可扫码绑定一个槽位，播放时自动轮换抗风控；各人观看历史仍按同步口令独立保存。
+      </div>
+      <div id="qrPanel" style="display:none;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:14px;margin-bottom:12px;text-align:center">
+        <img id="qrImg" alt="扫码登录" style="width:176px;height:176px;border-radius:12px;background:#fff;padding:6px;display:block;margin:0 auto 10px" />
+        <div id="qrStatus" style="font-size:13px;color:rgba(255,255,255,0.88);margin-bottom:10px">请使用红果短剧 / 抖音 App 扫码确认</div>
+        <button class="sync-btn" id="btnQrCancel" style="background:rgba(255,255,255,0.12)">取消扫码</button>
+      </div>
+      <div class="sheet-body">
+        <div class="drama-list" id="accountList"></div>
       </div>
     </div>
   </div>
@@ -2456,10 +2479,13 @@
 
     // Sheets
     function openSheet(id) { document.getElementById(id).classList.add("open"); }
-    function closeSheet(id) { document.getElementById(id).classList.remove("open"); }
+    function closeSheet(id) {
+      document.getElementById(id).classList.remove("open");
+      if (id === "accountSheet" && typeof cancelQrLogin === "function") cancelQrLogin();
+    }
     document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click", () => closeSheet(b.dataset.close)));
     document.querySelectorAll(".sheet-mask").forEach(m => m.addEventListener("click", (e) => {
-      if (e.target === m) m.classList.remove("open");
+      if (e.target === m) closeSheet(m.id);
     }));
     document.querySelectorAll(".sheet").forEach(sheet => {
       let sStartY = 0, sDy = 0, sDragging = false;
@@ -2889,6 +2915,136 @@
         pushCloudSync(false);
       }
     });
+
+    // Family Account Pool (Multi-slot QR login)
+    let qrPollTimer = 0, activeQrSlot = -1, activeQrLoginId = "";
+    async function cancelQrLogin() {
+      clearTimeout(qrPollTimer);
+      qrPollTimer = 0;
+      const slot = activeQrSlot, loginId = activeQrLoginId;
+      activeQrSlot = -1;
+      activeQrLoginId = "";
+      document.getElementById("qrPanel").style.display = "none";
+      if (slot >= 0 && loginId) {
+        fetch("/api/accounts/qr/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slot, loginId }),
+        }).catch(() => {});
+      }
+    }
+    async function loadAccountPool() {
+      const list = document.getElementById("accountList");
+      list.innerHTML = '<div style="text-align:center;color:rgba(255,255,255,0.5);padding:24px 0">加载账号池状态...</div>';
+      try {
+        const res = await fetch("/api/accounts", { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || "获取失败");
+        list.innerHTML = "";
+        (data.accounts || []).forEach(acc => {
+          const card = document.createElement("div");
+          card.className = "drama-card";
+          card.style.cursor = "default";
+          const statusText = acc.loggedIn
+            ? `已登录 · ${acc.share ? "共享中" : "已绑定"}${acc.nickname ? " (" + acc.nickname + ")" : ""}`
+            : (acc.cooldownSec > 0 ? `未登录 · 冷却中(${acc.cooldownSec}s)` : "未登录 · 匿名备用");
+          const badgeColor = acc.loggedIn ? "#4ade80" : "rgba(255,255,255,0.55)";
+          card.innerHTML = `
+            <div class="drama-meta">
+              <div class="drama-name">家庭账号 #${acc.slot + 1}</div>
+              <div class="drama-sub" style="color:${badgeColor};margin-bottom:0">${statusText}</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-shrink:0">
+              <button class="sync-btn js-qr-btn" style="padding:0 12px">${acc.loggedIn ? "换绑" : "扫码登录"}</button>
+              ${acc.loggedIn ? '<button class="sync-btn js-logout-btn" style="background:rgba(255,255,255,0.12)">退出</button>' : ""}
+            </div>`;
+          card.querySelector(".js-qr-btn").onclick = () => startQrLogin(acc.slot);
+          const outBtn = card.querySelector(".js-logout-btn");
+          if (outBtn) outBtn.onclick = () => logoutAccount(acc.slot);
+          list.appendChild(card);
+        });
+      } catch (e) {
+        list.innerHTML = `<div style="text-align:center;color:#ff6b81;padding:24px 0">${e.message || "加载失败"}</div>`;
+      }
+    }
+    async function startQrLogin(slot) {
+      await cancelQrLogin();
+      const panel = document.getElementById("qrPanel");
+      const img = document.getElementById("qrImg");
+      const statusEl = document.getElementById("qrStatus");
+      panel.style.display = "block";
+      img.removeAttribute("src");
+      statusEl.textContent = `正在为家庭账号 #${slot + 1} 生成二维码...`;
+      try {
+        const res = await fetch("/api/accounts/qr/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slot }),
+        });
+        const json = await res.json();
+        if (!json.ok || !json.data || !json.data.image || !json.data.loginId) {
+          throw new Error(json.error || "生成二维码失败");
+        }
+        activeQrSlot = slot;
+        activeQrLoginId = json.data.loginId;
+        img.src = json.data.image;
+        statusEl.textContent = `请用红果短剧 / 抖音 App 扫码绑定（槽位 #${slot + 1}）`;
+        const deadline = Date.now() + ((json.data.expiresIn || 60) * 1000);
+        const poll = async () => {
+          if (activeQrSlot !== slot || !activeQrLoginId) return;
+          if (Date.now() > deadline) {
+            statusEl.textContent = "二维码已过期，请重新点击扫码";
+            activeQrLoginId = "";
+            return;
+          }
+          try {
+            const pr = await fetch("/api/accounts/qr/poll", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ slot, loginId: activeQrLoginId }),
+            }).then(r => r.json());
+            const st = pr && pr.data && String(pr.data.status || "");
+            if (pr && pr.accountStatus && pr.accountStatus.loggedIn) {
+              activeQrSlot = -1;
+              activeQrLoginId = "";
+              panel.style.display = "none";
+              toast(`家庭账号 #${slot + 1} 登录并开启共享成功！`);
+              loadAccountPool();
+              return;
+            }
+            if (st === "scanned") statusEl.textContent = "已扫码，请在手机上确认登录...";
+            else if (st === "expired" || st === "cancelled" || st === "failed") {
+              statusEl.textContent = "扫码已取消或过期，请重试";
+              activeQrLoginId = "";
+              return;
+            }
+          } catch (_) {}
+          qrPollTimer = setTimeout(poll, 2000);
+        };
+        qrPollTimer = setTimeout(poll, 2000);
+      } catch (e) {
+        statusEl.textContent = "生成失败: " + (e.message || "请重试");
+      }
+    }
+    async function logoutAccount(slot) {
+      try {
+        await fetch("/api/accounts/logout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slot }),
+        });
+        toast(`家庭账号 #${slot + 1} 已退出`);
+        loadAccountPool();
+      } catch (_) {
+        toast("退出失败");
+      }
+    }
+    document.getElementById("btnAccounts").addEventListener("click", () => {
+      closeSheet("libSheet");
+      openSheet("accountSheet");
+      loadAccountPool();
+    });
+    document.getElementById("btnQrCancel").addEventListener("click", cancelQrLogin);
 
     // Boot (support ?s=seriesId&ep=1 direct share link; otherwise auto-resume or start fresh random feed)
     async function boot() {
