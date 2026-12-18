@@ -816,10 +816,10 @@ let v5FailStreak = 0;
 let sdcCooldownUntil = 0;
 let sdcCooldownMsg = '';
 const V5_BACKOFF_MS = [15 * 1000, 60 * 1000, 3 * 60 * 1000];
-async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') {
-  const cached = getPlayCache(videoId, preferredQuality);
+async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '', forceRefresh = false) {
+  const cached = !forceRefresh ? getPlayCache(videoId, preferredQuality) : null;
   if (cached) return cached;
-  if (playInfoInFlight.has(videoId)) return playInfoInFlight.get(videoId);
+  if (!forceRefresh && playInfoInFlight.has(videoId)) return playInfoInFlight.get(videoId);
 
   const p = (async () => {
     const trySdc = async () => {
@@ -997,8 +997,9 @@ const server = http.createServer(async (req, res) => {
         const seriesId = String(parsed.args[0] || '');
         const videoId = String(parsed.args[1]);
         const prefQ = parsed.args[2] ? String(parsed.args[2]) : '';
+        const forceRefresh = Boolean(parsed.args[3]);
         try {
-          const resolved = await resolvePlayInfoUnified(seriesId, videoId, prefQ);
+          const resolved = await resolvePlayInfoUnified(seriesId, videoId, prefQ, forceRefresh);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, data: resolved.data, source: resolved.source }));
           return;

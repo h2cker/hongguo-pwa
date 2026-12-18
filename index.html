@@ -1288,20 +1288,20 @@
     }
 
     const inFlightPlayInfo = new Map();
-    async function getPlayInfo(seriesId, videoId) {
+    async function getPlayInfo(seriesId, videoId, forceRefresh = false) {
       const cacheKey = `${seriesId}:${videoId}`;
-      const cached = getCachedPlayInfo(cacheKey);
+      const cached = !forceRefresh ? getCachedPlayInfo(cacheKey) : null;
       if (cached) return cached;
-      if (inFlightPlayInfo.has(cacheKey)) return inFlightPlayInfo.get(cacheKey);
+      if (!forceRefresh && inFlightPlayInfo.has(cacheKey)) return inFlightPlayInfo.get(cacheKey);
       const p = (async () => {
         let info;
         try {
-          info = await api("PlayInfo", [seriesId, videoId, state.quality]);
+          info = await api("PlayInfo", [seriesId, videoId, state.quality, forceRefresh]);
         } catch (err) {
           const msg = String((err && err.message) || err || "");
           if (msg.includes("通道") || msg.includes("繁忙") || msg.includes("后再试") || msg.includes("空响应") || msg.includes("502") || msg.includes("bytevc2")) throw err;
           await new Promise(r => setTimeout(r, 450));
-          info = await api("PlayInfo", [seriesId, videoId, state.quality]);
+          info = await api("PlayInfo", [seriesId, videoId, state.quality, forceRefresh]);
         }
         if (state.playCache.size >= 30) {
           const firstKey = state.playCache.keys().next().value;
@@ -1623,7 +1623,7 @@
       try {
         let targetSrc = preloadedBlobUrl;
         if (!targetSrc) {
-          const info = cachedInfo || await getPlayInfo(state.series.id, ep.videoId);
+          const info = cachedInfo || await getPlayInfo(state.series.id, ep.videoId, isRetry);
           if (seq !== playSeq) return;
           const chosen = pickQualityUrl(info);
           if (!chosen) throw new Error("暂无可用播放源");
