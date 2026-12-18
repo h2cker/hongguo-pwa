@@ -664,6 +664,15 @@ async function refreshAllAccountStatuses() {
   }));
 }
 
+function pickPreferredNode() {
+  const now = Date.now();
+  return (
+    sdcNodes.find((n) => now >= n.cooldownUntil && n.loggedIn) ||
+    sdcNodes.find((n) => now >= n.cooldownUntil) ||
+    sdcNodes[0]
+  );
+}
+
 function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -799,7 +808,7 @@ function fetchSeriesDetailV5(sid) {
 function callUpstreamSeriesDetail(sid) {
   return new Promise((resolve, reject) => {
     const payload = Buffer.from(JSON.stringify({ method: 'SeriesDetail', args: [sid] }), 'utf8');
-    const target = new URL('/api/call', UPSTREAM_API);
+    const target = new URL('/api/call', pickPreferredNode().url);
     const req = http.request(
       target,
       {
@@ -865,7 +874,7 @@ async function resolveSeriesDetailUnified(sid) {
 }
 
 function forwardToShortDramaCat(req, res, bodyBuf, cacheMethod = '') {
-  const target = new URL(req.url, UPSTREAM_API);
+  const target = new URL(req.url, pickPreferredNode().url);
   const fwdHeaders = {
     ...req.headers,
     host: '127.0.0.1:9587',
@@ -973,20 +982,32 @@ async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) 
 
     let v5Timer;
     let startV5;
-    const v5Attempt = new Promise((resolve, reject) => {
-      startV5 = () => {
+    const clearV5Timer = () => {
+      if (v5Timer) {
         clearTimeout(v5Timer);
         v5Timer = undefined;
+      }
+    };
+    const v5Attempt = new Promise((resolve, reject) => {
+      startV5 = () => {
+        clearV5Timer();
         tryV5().then(resolve, reject);
       };
       v5Timer = setTimeout(startV5, V5_HEDGE_DELAY_MS);
     });
-    const sdcAttempt = trySdc().catch(err => {
-      if (v5Timer) startV5();
-      throw err;
-    });
+    const sdcAttempt = trySdc().then(
+      (res) => {
+        clearV5Timer();
+        return res;
+      },
+      (err) => {
+        if (v5Timer) startV5();
+        throw err;
+      }
+    );
     try {
       const entry = await Promise.any([sdcAttempt, v5Attempt]);
+      clearV5Timer();
       setPlayCache(videoId, entry);
       return entry;
     } catch (aggErr) {
