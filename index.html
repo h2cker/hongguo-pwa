@@ -692,10 +692,16 @@
       <div style="font-size:12px;color:rgba(255,255,255,0.62);margin:0 0 10px;line-height:1.5">
         每个家庭成员可扫码绑定一个槽位，播放时自动轮换抗风控；各人观看历史仍按同步口令独立保存。
       </div>
-      <div id="qrPanel" style="display:none;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:14px;margin-bottom:12px;text-align:center">
-        <img id="qrImg" alt="扫码登录" style="width:176px;height:176px;border-radius:12px;background:#fff;padding:6px;display:block;margin:0 auto 10px" />
-        <div id="qrStatus" style="font-size:13px;color:rgba(255,255,255,0.88);margin-bottom:10px">请使用红果短剧 / 抖音 App 扫码确认</div>
-        <button class="sync-btn" id="btnQrCancel" style="background:rgba(255,255,255,0.12)">取消扫码</button>
+      <div id="qrPanel" style="display:none;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:16px;margin-bottom:12px;text-align:center">
+        <div style="background:#fff;padding:16px;border-radius:14px;display:inline-block;margin:0 auto 10px">
+          <img id="qrImg" alt="扫码登录" style="width:236px;height:236px;display:block;border-radius:0;image-rendering:pixelated" />
+        </div>
+        <div id="qrStatus" style="font-size:13px;color:rgba(255,255,255,0.92);margin-bottom:6px">请使用红果短剧 / 抖音 App 扫码确认</div>
+        <div style="font-size:11px;color:rgba(255,255,255,0.55);margin-bottom:12px">提示：可提高屏幕亮度扫码，或长按图片保存到相册后在红果/抖音「扫一扫 → 相册」识别</div>
+        <div style="display:flex;gap:8px;justify-content:center">
+          <button class="sync-btn" id="btnQrRefresh" style="background:rgba(255,255,255,0.16)">刷新二维码</button>
+          <button class="sync-btn" id="btnQrCancel" style="background:rgba(255,255,255,0.12)">取消扫码</button>
+        </div>
       </div>
       <div class="sheet-body">
         <div class="drama-list" id="accountList"></div>
@@ -3044,6 +3050,7 @@
       openSheet("accountSheet");
       loadAccountPool();
     });
+    document.getElementById("btnQrRefresh").addEventListener("click", () => { if (activeQrSlot >= 0) startQrLogin(activeQrSlot); });
     document.getElementById("btnQrCancel").addEventListener("click", cancelQrLogin);
 
     // Boot (support ?s=seriesId&ep=1 direct share link; otherwise auto-resume or start fresh random feed)
