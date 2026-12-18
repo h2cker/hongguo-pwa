@@ -1724,11 +1724,11 @@
 
       if ((state.retryCount || 0) < 2) {
         state.retryCount = (state.retryCount || 0) + 1;
-        if (state.retryCount === 2 && state.quality === "1080p") {
+        if (state.quality === "1080p" && (state.retryCount >= 2 || reason === "加载超时")) {
           state.quality = "720p";
           localStorage.setItem("hg_quality", "720p");
           document.getElementById("qualityLabel").textContent = "720p";
-          toast(`1080p ${reason}，已自动切换 720p 重试`);
+          toast(`1080p ${reason}，已自动切换 720p 流畅播放`);
         } else {
           toast(`视频${reason}，正在重试 (${state.retryCount}/2)...`);
         }
@@ -1752,16 +1752,17 @@
         slowHintTimer = setTimeout(() => {
           if (v === player && !v.paused && v.readyState < 3 && !slowHintShown) {
             slowHintShown = true;
-            setLoading(true, "正在缓冲高清片源，可切 720p");
-            toast("正在缓冲高清片源，可切 720p 秒播");
+            setLoading(true, "1080p 缓冲较慢，即将自动切 720p");
+            toast("1080p 缓冲较慢，即将自动切 720p");
           }
-        }, 8000);
+        }, 5000);
       }
+      const timeoutMs = state.quality === "1080p" ? 12000 : 25000;
       stallTimer = setTimeout(() => {
         if (v === player && !v.paused && v.readyState < 3) {
           handlePlayerFailure(v, "加载超时");
         }
-      }, 35000);
+      }, timeoutMs);
     }
 
     players.forEach(v => {
