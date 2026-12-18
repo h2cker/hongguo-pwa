@@ -813,6 +813,8 @@ function forwardToShortDramaCat(req, res, bodyBuf, cacheMethod = '') {
 
 let v5CooldownUntil = 0;
 let v5FailStreak = 0;
+let sdcCooldownUntil = 0;
+let sdcCooldownMsg = '';
 const V5_BACKOFF_MS = [15 * 1000, 60 * 1000, 3 * 60 * 1000];
 async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') {
   const cached = getPlayCache(videoId, preferredQuality);
@@ -821,10 +823,26 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '') 
 
   const p = (async () => {
     const trySdc = async () => {
-      const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
-      const entry = { data: upstreamData, source: 'sdc-fallback', ts: Date.now() };
-      setPlayCache(videoId, entry);
-      return entry;
+      if (Date.now() < sdcCooldownUntil) {
+        throw new Error(sdcCooldownMsg || '播放通道冷却恢复中，请稍候几秒再试');
+      }
+      try {
+        const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
+        sdcCooldownUntil = 0;
+        sdcCooldownMsg = '';
+        const entry = { data: upstreamData, source: 'sdc-fallback', ts: Date.now(), expiresAt: Date.now() + 25 * 60 * 1000 };
+        setPlayCache(videoId, entry);
+        return entry;
+      } catch (err) {
+        const m = String((err && err.message) || err || '');
+        const match = m.match(/预计约\s*(\d+)\s*秒后/);
+        if (match || m.includes('暂无可切换')) {
+          const sec = match ? parseInt(match[1], 10) : 10;
+          sdcCooldownUntil = Date.now() + Math.min(Math.max(sec, 3), 15) * 1000;
+          sdcCooldownMsg = m;
+        }
+        throw err;
+      }
     };
     const tryV5 = async () => {
       if (Date.now() < v5CooldownUntil) throw new Error('v5 cooldown');
