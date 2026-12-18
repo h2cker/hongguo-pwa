@@ -50,6 +50,7 @@
     #player {
       position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%;
       object-fit: contain; object-position: center center; display: block; background: transparent;
+      touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
     }
 
     /* Poster & Big Play */
@@ -2043,6 +2044,8 @@
         return;
       }
       if (e.target.closest(".top-bar, .right-bar, .bottom-info, .progress-wrap, .sheet-mask, #posterOverlay, #centerControl, #nextHint, #unlockBtn")) return;
+      // WebKit checks for the loupe on touchstart, before our hold timer fires.
+      if (e.cancelable) e.preventDefault();
       touchStartY = e.touches[0].clientY;
       touchStartX = e.touches[0].clientX;
       moved = false;
@@ -2059,7 +2062,7 @@
           seekHud.classList.add("show");
         }
       }, 350);
-    }, { passive: true });
+    }, { passive: false });
     stage.addEventListener("touchmove", (e) => {
       if (!touchStartY) return;
       if (e.touches && e.touches.length > 1) { resetTouchState(); return; }
