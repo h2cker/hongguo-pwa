@@ -646,7 +646,11 @@ async function refreshAllAccountStatuses() {
   await Promise.allSettled(
     sdcNodes.map(async (node) => {
       try {
-        const res = await callNodeRpc(node, 'AccountStatus', [], 5000);
+        let res = await callNodeRpc(node, 'AccountStatus', [], 5000);
+        if (res && res.ok && res.data && res.data.share === true && !res.data.loggedIn) {
+          await callNodeRpc(node, 'AccountSetShare', [false], 5000).catch(() => {});
+          res = await callNodeRpc(node, 'AccountStatus', [], 5000);
+        }
         if (res && res.ok && res.data) updateNodeAccountState(node, res.data);
       } catch (_) {}
     })
@@ -1109,10 +1113,12 @@ const server = http.createServer(async (req, res) => {
       const st = r && r.data && String(r.data.status || '');
       if (r && r.ok && st && st !== 'pending' && st !== 'scanned' && st !== 'expired' && st !== 'cancelled' && st !== 'failed') {
         try {
-          const acc = await callNodeRpc(node, 'AccountStatus', [], 5000);
+          let acc = await callNodeRpc(node, 'AccountStatus', [], 5000);
+          if (acc && acc.ok && acc.data && acc.data.share && !acc.data.loggedIn) {
+            await callNodeRpc(node, 'AccountSetShare', [false], 5000).catch(() => {});
+            acc = await callNodeRpc(node, 'AccountStatus', [], 5000);
+          }
           if (acc && acc.ok && acc.data && acc.data.loggedIn) {
-            await callNodeRpc(node, 'AccountSetShare', [true], 5000).catch(() => {});
-            acc.data.share = true;
             updateNodeAccountState(node, acc.data);
             node.cooldownUntil = 0;
             node.cooldownMsg = '';

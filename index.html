@@ -172,11 +172,19 @@
       display: flex; align-items: center; justify-content: space-between; z-index: 12;
       transition: opacity 0.25s, transform 0.25s;
     }
-    .tabs { display: flex; gap: 12px; align-items: center; }
+    .tabs { display: flex; gap: 10px; align-items: center; }
     .tab-btn {
       background: none; border: none; color: rgba(255,255,255,0.65);
       font-size: 15px; font-weight: 500; padding: 6px 2px 8px; position: relative; cursor: pointer;
+      display: inline-flex; align-items: center; line-height: 1.2;
       transition: color 0.2s; white-space: nowrap;
+    }
+    #netBadge {
+      display: inline-flex; align-items: center; justify-content: center;
+      height: 18px; padding: 0 6px; border-radius: 9px;
+      font-size: 10px; font-weight: 700; line-height: 1; letter-spacing: 0.2px;
+      white-space: nowrap; flex-shrink: 0;
+      margin-bottom: 2px;
     }
     .tab-btn.active { color: #fff; font-weight: 700; font-size: 16px; }
     .tab-btn.active::after {
@@ -516,7 +524,7 @@
         <button class="tab-btn active" data-tab="16">推荐</button>
         <button class="tab-btn" data-tab="39">真人剧</button>
         <button class="tab-btn" data-tab="36">漫剧</button>
-        <span id="netBadge" style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:8px;letter-spacing:0.2px;white-space:nowrap;align-self:center;margin-left:2px"></span>
+        <span id="netBadge"></span>
       </div>
       <div class="top-actions">
         <button class="icon-pill" id="btnRank">
@@ -2953,7 +2961,7 @@
           card.className = "drama-card";
           card.style.cursor = "default";
           const statusText = acc.loggedIn
-            ? `已登录 · ${acc.share ? "共享中" : "已绑定"}${acc.nickname ? " (" + acc.nickname + ")" : ""}`
+            ? `已登录 · 池内生效${acc.nickname ? " (" + acc.nickname + ")" : ""}`
             : (acc.cooldownSec > 0 ? `未登录 · 冷却中(${acc.cooldownSec}s)` : "未登录 · 匿名备用");
           const badgeColor = acc.loggedIn ? "#4ade80" : "rgba(255,255,255,0.55)";
           card.innerHTML = `
@@ -3015,7 +3023,7 @@
               activeQrSlot = -1;
               activeQrLoginId = "";
               panel.style.display = "none";
-              toast(`家庭账号 #${slot + 1} 登录并开启共享成功！`);
+              toast(`家庭账号 #${slot + 1} 登录成功！`);
               loadAccountPool();
               return;
             }
