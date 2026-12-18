@@ -1092,7 +1092,7 @@
           };
 
           const reqCursor = buildFeedCursor(state.cursor, seenIds);
-          let res = await api("RecommendTab", [state.tabType, reqCursor]);
+          let res = await api("RecommendTab", [state.tabType, reqCursor]).catch(() => null);
           let items = (res && res.items) || [];
           let fresh = items.filter(isFreshItem);
 
@@ -1115,13 +1115,13 @@
           }
           if (!items.length) {
             const fallbackCursor = buildFeedCursor(0, seenIds.slice(-100));
-            res = await api("RecommendTab", [state.tabType, fallbackCursor]);
+            res = await api("RecommendTab", [state.tabType, fallbackCursor]).catch(() => null);
             items = (res && res.items) || [];
             nextCursor = (res && res.cursor) || 0;
             fresh = items.filter(isFreshItem);
           }
           if (!items.length) {
-            res = await api("RecommendTab", [state.tabType, 0]);
+            res = await api("RecommendTab", [state.tabType, 0]).catch(() => null);
             items = (res && res.items) || [];
             nextCursor = (res && res.cursor) || 0;
             fresh = items.filter(isFreshItem);
