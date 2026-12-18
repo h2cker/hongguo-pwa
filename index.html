@@ -1849,11 +1849,11 @@
           saveHistory(v.currentTime);
         }
         const nextEp = state.episodes[state.epIdx + 1];
-        if (v.currentTime >= 3.5 || (v.duration > 0 && v.currentTime > v.duration * 0.25)) {
+        const bufEnd = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
+        if (v.currentTime >= 1.5 || (v.duration > 0 && bufEnd >= v.duration - 1.5)) {
           warmNextPlayInfo();
           // Only pre-download next episode into RAM after current video is fully buffered,
           // so preload fetch never steals bandwidth from active playback on mobile/VPS.
-          const bufEnd = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
           if (bufEnd >= v.duration - 1.5) {
             preloadNextEpisode();
           }
