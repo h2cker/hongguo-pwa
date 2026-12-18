@@ -843,18 +843,27 @@
       seekBar.style.background = `linear-gradient(to right, #fe2c55 ${pct}%, rgba(255,255,255,0.24) ${pct}%)`;
     }
 
-    async function api(method, args = []) {
+    async function api(method, args = [], signal) {
       const res = await fetch("/api/call", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ method, args }),
+        signal,
       });
       if (res.status === 401) {
         document.getElementById("authMask").classList.add("open");
         throw new Error("需要访问密码");
       }
+      if (method === "PlayInfo" && res.status >= 500) {
+        throw Object.assign(new Error(`播放地址请求失败（HTTP ${res.status}）`), { code: "PLAYINFO_UNAVAILABLE" });
+      }
       const data = await res.json();
-      if (!data.ok) throw new Error(data.error || "请求失败");
+      if (!data.ok) {
+        throw Object.assign(new Error(data.error || "请求失败"), {
+          code: data.code,
+          retryAfterMs: data.retryAfterMs,
+        });
+      }
       return data.data;
     }
 
@@ -1271,9 +1280,23 @@
       await playEpisode(epIdx, resumeSec);
     }
 
-    function pickQualityUrl(info) {
-      const qs = info.qualities || [];
-      return qs.find(q => q.name === state.quality) || qs.find(q => q.name === "720p") || qs[qs.length - 1];
+    let adaptiveQuality = "";
+    let adaptiveQualityUntil = 0;
+    function preferredPlaybackQuality() {
+      return Date.now() < adaptiveQualityUntil && parseInt(adaptiveQuality, 10) < parseInt(state.quality, 10)
+        ? adaptiveQuality : state.quality;
+    }
+    function pickQualityUrl(info, preferredQuality = preferredPlaybackQuality()) {
+      const qs = Array.isArray(info?.qualities) ? info.qualities.filter(quality => quality?.url) : [];
+      return qs.find(q => q.name === preferredQuality) || qs.find(q => q.name === "720p") || qs[qs.length - 1];
+    }
+    function lowerQuality(info, currentQuality) {
+      const current = parseInt(currentQuality, 10);
+      return (info?.qualities || []).reduce((best, quality) => {
+        const height = parseInt(quality?.name, 10);
+        return quality?.url && height < current && height > parseInt(best || "0", 10)
+          ? quality.name : best;
+      }, "");
     }
 
     const PLAY_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -1288,27 +1311,52 @@
     }
 
     const inFlightPlayInfo = new Map();
-    async function getPlayInfo(seriesId, videoId, forceRefresh = false) {
+    async function getPlayInfo(seriesId, videoId, {
+      forceRefresh = false, preload = false, quality = preferredPlaybackQuality(),
+    } = {}) {
       const cacheKey = `${seriesId}:${videoId}`;
+      const pending = inFlightPlayInfo.get(cacheKey);
+      if (pending) {
+        if (preload) return pending;
+        try {
+          return await pending;
+        } catch (err) {
+          if (err.code !== "PRELOAD_DEFERRED") throw err;
+          return getPlayInfo(seriesId, videoId, { forceRefresh, quality });
+        }
+      }
       const cached = !forceRefresh ? getCachedPlayInfo(cacheKey) : null;
       if (cached) return cached;
-      if (!forceRefresh && inFlightPlayInfo.has(cacheKey)) return inFlightPlayInfo.get(cacheKey);
+      if (forceRefresh) state.playCache.delete(cacheKey);
       const p = (async () => {
-        let info;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 18000);
         try {
-          info = await api("PlayInfo", [seriesId, videoId, state.quality, forceRefresh]);
+          const info = await api("PlayInfo",
+            [seriesId, videoId, quality, forceRefresh, preload ? "preload" : "play"],
+            controller.signal);
+          if (!pickQualityUrl(info, quality)) {
+            throw Object.assign(new Error("暂无可用播放地址"), { code: "PLAYINFO_UNAVAILABLE" });
+          }
+          if (state.playCache.size >= 30) {
+            state.playCache.delete(state.playCache.keys().next().value);
+          }
+          state.playCache.set(cacheKey, { info, ts: Date.now() });
+          return info;
         } catch (err) {
-          const msg = String((err && err.message) || err || "");
-          if (msg.includes("通道") || msg.includes("繁忙") || msg.includes("后再试") || msg.includes("空响应") || msg.includes("502") || msg.includes("bytevc2")) throw err;
-          await new Promise(r => setTimeout(r, 450));
-          info = await api("PlayInfo", [seriesId, videoId, state.quality, forceRefresh]);
+          if (err.code === "PRELOAD_DEFERRED") {
+            preloadRetryAt = Math.max(preloadRetryAt, Date.now() + 1000);
+          } else if (!String(err.message).includes("bytevc2")) {
+            preloadRetryAt = Math.max(preloadRetryAt, Date.now() + 15000);
+            clearPreload();
+          }
+          if (controller.signal.aborted) {
+            throw Object.assign(new Error("获取播放地址超时"), { code: "PLAYINFO_UNAVAILABLE" });
+          }
+          throw err;
+        } finally {
+          clearTimeout(timer);
         }
-        if (state.playCache.size >= 30) {
-          const firstKey = state.playCache.keys().next().value;
-          state.playCache.delete(firstKey);
-        }
-        state.playCache.set(cacheKey, { info, ts: Date.now() });
-        return info;
       })().finally(() => {
         inFlightPlayInfo.delete(cacheKey);
       });
@@ -1364,7 +1412,7 @@
         if (old && old !== blobUrl && old !== activeBlobUrl) URL.revokeObjectURL(old);
       }
       blobCache.set(key, blobUrl);
-      while (blobCache.size > 3) {
+      while (blobCache.size > 1) {
         const oldestKey = blobCache.keys().next().value;
         const oldestUrl = blobCache.get(oldestKey);
         blobCache.delete(oldestKey);
@@ -1378,22 +1426,33 @@
       }
       state.preloadState = { key: "", url: "", blobUrl: "", ready: false };
     }
+    function canPreloadPlayback() {
+      return playerSourceSeq === playSeq && failedPlaybackSeq !== playSeq && hasFirstFrame
+        && !document.hidden && !player.paused && !player.ended && player.readyState >= 3
+        && Date.now() >= preloadRetryAt;
+    }
     function warmNextPlayInfo() {
+      if (!canPreloadPlayback() || inFlightPlayInfo.size) return;
+      const seq = playSeq;
+      const quality = preferredPlaybackQuality();
+      if (warmInfoKeys.size > 60) warmInfoKeys.clear();
       const nextEp = state.episodes[state.epIdx + 1];
       if (state.series && nextEp && nextEp.videoId) {
-        const k = `${state.series.id}:${nextEp.videoId}:${state.quality}`;
+        const k = `${state.series.id}:${nextEp.videoId}:${quality}`;
         if (!warmInfoKeys.has(k)) {
           warmInfoKeys.add(k);
-          getPlayInfo(state.series.id, nextEp.videoId).catch(() => { warmInfoKeys.delete(k); });
+          getPlayInfo(state.series.id, nextEp.videoId, { preload: true }).catch(() => { warmInfoKeys.delete(k); });
+          return;
         }
       }
       const nextFeed = state.feed[state.feedIdx + 1];
       if (state.swipeMode === "series" && nextFeed && nextFeed.series && nextFeed.series.id) {
         if (nextFeed.episode && nextFeed.episode.videoId) {
-          const fk = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${state.quality}`;
+          const fk = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${quality}`;
           if (!warmInfoKeys.has(fk)) {
             warmInfoKeys.add(fk);
-            getPlayInfo(nextFeed.series.id, nextFeed.episode.videoId).catch(() => { warmInfoKeys.delete(fk); });
+            getPlayInfo(nextFeed.series.id, nextFeed.episode.videoId, { preload: true }).catch(() => { warmInfoKeys.delete(fk); });
+            return;
           }
         } else {
           const dk = `detail:${nextFeed.series.id}`;
@@ -1411,10 +1470,12 @@
               const ep0 = detail && detail.episodes && detail.episodes[0];
               if (ep0 && ep0.videoId) {
                 nextFeed.episode = ep0;
-                const fk = `${nextFeed.series.id}:${ep0.videoId}:${state.quality}`;
+                if (seq !== playSeq || !canPreloadPlayback() || inFlightPlayInfo.size) return;
+                const fk = `${nextFeed.series.id}:${ep0.videoId}:${preferredPlaybackQuality()}`;
                 if (!warmInfoKeys.has(fk)) {
                   warmInfoKeys.add(fk);
-                  await getPlayInfo(nextFeed.series.id, ep0.videoId);
+                  getPlayInfo(nextFeed.series.id, ep0.videoId, { preload: true })
+                    .catch(() => { warmInfoKeys.delete(fk); });
                 }
               }
             })().catch(() => { warmInfoKeys.delete(dk); });
@@ -1424,9 +1485,19 @@
       if (state.episodes.length > 1 && state.epIdx >= state.episodes.length - 2 && state.series) {
         findNextSeason(state.series).catch(() => {});
       }
-      if (warmInfoKeys.size > 60) warmInfoKeys.clear();
     }
     async function preloadNextEpisode() {
+      if (!canPreloadPlayback()) return;
+      const buffered = player.buffered;
+      let fullyBuffered = false;
+      for (let i = 0; i < buffered.length; i++) {
+        if (buffered.start(i) <= player.currentTime && buffered.end(i) >= player.duration - 1.5) {
+          fullyBuffered = true;
+          break;
+        }
+      }
+      if (!fullyBuffered) return;
+      const quality = preferredPlaybackQuality();
       const nextEp = state.episodes[state.epIdx + 1];
       const nextFeed = state.feed[state.feedIdx + 1];
       const hasNextEp = !!(state.series && nextEp && nextEp.videoId);
@@ -1438,7 +1509,7 @@
       let isSameSeries = true;
 
       if (hasNextEp) {
-        const epKey = `${state.series.id}:${nextEp.videoId}:${state.quality}`;
+        const epKey = `${state.series.id}:${nextEp.videoId}:${quality}`;
         if (!blobCache.has(epKey) && !skippedPreloadKeys.has(epKey)) {
           targetSeriesId = state.series.id;
           targetVideoId = nextEp.videoId;
@@ -1447,7 +1518,7 @@
         }
       }
       if (!targetVideoId && hasNextFeed && (state.swipeMode === "series" || !hasNextEp)) {
-        const feedKey = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${state.quality}`;
+        const feedKey = `${nextFeed.series.id}:${nextFeed.episode.videoId}:${quality}`;
         if (!blobCache.has(feedKey) && !skippedPreloadKeys.has(feedKey)) {
           targetSeriesId = nextFeed.series.id;
           targetVideoId = nextFeed.episode.videoId;
@@ -1456,16 +1527,20 @@
         }
       }
       if (!targetSeriesId || !targetVideoId) return;
-      const key = `${targetSeriesId}:${targetVideoId}:${state.quality}`;
+      const key = `${targetSeriesId}:${targetVideoId}:${quality}`;
       if (nextCover) { const img = new Image(); img.src = nextCover; }
       if (blobCache.has(key) || skippedPreloadKeys.has(key) || state.preloadState.key === key) return;
-      if (Date.now() < preloadRetryAt) return;
       clearPreload();
-      state.preloadState = { key, url: "", blobUrl: "", ready: false };
+      const preload = { key, url: "", blobUrl: "", ready: false };
+      state.preloadState = preload;
       try {
-        const info = await getPlayInfo(targetSeriesId, targetVideoId);
-        if (state.preloadState.key !== key) return;
-        const chosen = pickQualityUrl(info);
+        const info = await getPlayInfo(targetSeriesId, targetVideoId, { preload: true, quality });
+        if (state.preloadState !== preload) return;
+        if (!canPreloadPlayback()) {
+          clearPreload();
+          return;
+        }
+        const chosen = pickQualityUrl(info, quality);
         if (!chosen) {
           clearPreload();
           preloadRetryAt = Date.now() + 3000;
@@ -1477,19 +1552,20 @@
         const res = await fetch(chosen.url, { signal: preloadAbort.signal });
         if (!res.ok) throw new Error("HTTP " + res.status);
         const len = parseInt(res.headers.get("content-length") || "0", 10);
-        const maxBlobBytes = isSameSeries ? (35 * 1024 * 1024) : (12 * 1024 * 1024);
+        const maxBlobBytes = isSameSeries ? (15 * 1024 * 1024) : (10 * 1024 * 1024);
         if (!len || len > maxBlobBytes) {
           skippedPreloadKeys.add(key);
           clearPreload();
           return;
         }
         const blob = await res.blob();
-        if (state.preloadState.key !== key) return;
+        if (state.preloadState !== preload) return;
         const bUrl = URL.createObjectURL(blob);
         storeBlobCache(key, bUrl);
         state.preloadState.blobUrl = bUrl;
         state.preloadState.ready = true;
       } catch (err) {
+        if (state.preloadState !== preload) return;
         if (err && err.name === "AbortError") return;
         if (String(err && err.message).includes("bytevc2") && state.swipeMode === "series") {
           const nextFeed = state.feed[state.feedIdx + 1];
@@ -1501,10 +1577,8 @@
             return;
           }
         }
-        if (state.preloadState.key === key) {
-          clearPreload();
-          preloadRetryAt = Date.now() + 3000;
-        }
+        clearPreload();
+        preloadRetryAt = Math.max(preloadRetryAt, Date.now() + 3000);
       }
     }
 
@@ -1564,7 +1638,11 @@
     }
 
     let playSeq = 0;
-    async function playEpisode(epIdx, resumeSec = 0, isRetry = false) {
+    let playerSourceSeq = -1;
+    let failedPlaybackSeq = -1;
+    let activeMediaQuality = "";
+    async function playEpisode(epIdx, resumeSec = 0, isRetry = false,
+        { quality = preferredPlaybackQuality(), reusePlayInfo = false } = {}) {
       if (!state.episodes.length) return;
       if (epIdx < 0) epIdx = 0;
       if (epIdx >= state.episodes.length) {
@@ -1580,6 +1658,7 @@
         return;
       }
       const seq = ++playSeq;
+      clearStallWatch();
       if (!isRetry) state.retryCount = 0;
       state.epIdx = epIdx;
       state.pendingSeekSec = resumeSec > 3 ? resumeSec : 0;
@@ -1598,7 +1677,7 @@
       posterOverlay.style.backgroundImage = epCoverInit ? `url("${epCoverInit}")` : "none";
       if (!state.userInteracted) posterOverlay.classList.add("show");
 
-      const expectedKey = `${state.series.id}:${ep.videoId}:${state.quality}`;
+      const expectedKey = `${state.series.id}:${ep.videoId}:${quality}`;
       const preloadedBlobUrl = (!isRetry && (blobCache.get(expectedKey) || (state.preloadState.key === expectedKey && state.preloadState.blobUrl))) || "";
       if (preloadedBlobUrl) {
         blobCache.delete(expectedKey);
@@ -1607,8 +1686,6 @@
         clearPreload();
       }
 
-      const cacheKey = `${state.series.id}:${ep.videoId}`;
-      const cachedInfo = !isRetry ? getCachedPlayInfo(cacheKey) : null;
       const epCover = ep.cover || (state.series && state.series.cover) || "";
       hasFirstFrame = false;
       if (!preloadedBlobUrl) {
@@ -1622,12 +1699,20 @@
 
       try {
         let targetSrc = preloadedBlobUrl;
+        let actualQuality = quality;
+        if (preloadedBlobUrl) {
+          actualQuality = pickQualityUrl(getCachedPlayInfo(`${state.series.id}:${ep.videoId}`), quality)?.name || quality;
+        }
         if (!targetSrc) {
-          const info = cachedInfo || await getPlayInfo(state.series.id, ep.videoId, isRetry);
+          const info = await getPlayInfo(state.series.id, ep.videoId, {
+            forceRefresh: isRetry && !reusePlayInfo,
+            quality,
+          });
           if (seq !== playSeq) return;
-          const chosen = pickQualityUrl(info);
+          const chosen = pickQualityUrl(info, quality);
           if (!chosen) throw new Error("暂无可用播放源");
           targetSrc = chosen.url;
+          actualQuality = chosen.name || quality;
         }
 
         const prevBlobUrl = activeBlobUrl;
@@ -1635,6 +1720,9 @@
         player.poster = ep.cover || (state.series && state.series.cover) || "";
         player.muted = false;
         player.defaultPlaybackRate = state.speed;
+        playerSourceSeq = seq;
+        activeMediaQuality = actualQuality;
+        document.getElementById("qualityLabel").textContent = actualQuality;
         player.src = targetSrc;
         applySpeed();
         if (player.webkitPresentationMode !== "picture-in-picture" && !document.pictureInPictureElement) {
@@ -1651,7 +1739,7 @@
           state.pendingAutoPlay = true;
           posterOverlay.classList.remove("show");
           player.play().catch(err => {
-            if (err && err.name === "AbortError") return;
+            if (seq !== playSeq || (err && err.name === "AbortError")) return;
             setLoading(false);
             posterOverlay.classList.add("show");
           });
@@ -1659,10 +1747,17 @@
           setLoading(false);
         }
       } catch (e) {
+        if (seq !== playSeq) return;
         const msg = String((e && e.message) || e || "");
-        if (!isRetry && (msg.includes("通道") || msg.includes("繁忙") || msg.includes("502"))) {
+        const retryDelay = Math.max(3000, (Number(e.retryAfterMs) || 0) + 100);
+        const retryable = e.code === "PLAYINFO_UNAVAILABLE" || e instanceof TypeError || /通道|繁忙|空响应|502/.test(msg);
+        if (!isRetry && retryable && retryDelay <= 5000) {
           setLoading(true, "播放通道恢复中，正在自动重试...", epCover);
-          setTimeout(() => { if (seq === playSeq) playEpisode(epIdx, resumeSec, true); }, 2200);
+          setTimeout(() => {
+            if (seq === playSeq && state.episodes[state.epIdx]?.videoId === ep.videoId) {
+              playEpisode(state.epIdx, resumeSec, true, { quality });
+            }
+          }, retryDelay);
           return;
         }
         setLoading(false);
@@ -1671,7 +1766,12 @@
           setTimeout(() => { if (seq === playSeq) playFeedItem(state.feedIdx + 1); }, 100);
           return;
         }
-        toast("播放失败: " + msg);
+        failedPlaybackSeq = seq;
+        state.pendingAutoPlay = false;
+        player.pause();
+        posterOverlay.classList.add("show");
+        showUI(false);
+        toast(retryable ? "播放地址暂不可用，点击播放重试" : "播放失败: " + msg);
       }
     }
 
@@ -1701,7 +1801,7 @@
     let lastSaveSec = 0;
     let stallTimer = 0;
     let slowHintTimer = 0;
-    let slowHintShown = false;
+    let stallPosition = 0;
     function clearStallWatch() {
       clearTimeout(stallTimer);
       clearTimeout(slowHintTimer);
@@ -1716,28 +1816,38 @@
         }
         return;
       }
+      if (playerSourceSeq !== playSeq || failedPlaybackSeq === playSeq) return;
+      const seq = playSeq;
+      failedPlaybackSeq = seq;
+      state.pendingAutoPlay = false;
       clearStallWatch();
       const ep = state.episodes[state.epIdx];
       if (!ep || !state.series) return;
-      state.playCache.delete(`${state.series.id}:${ep.videoId}`);
+      const cacheKey = `${state.series.id}:${ep.videoId}`;
+      const quality = activeMediaQuality || state.quality;
+      const fallbackQuality = reason === "加载超时" ? lowerQuality(getCachedPlayInfo(cacheKey), quality) : "";
+      if (!fallbackQuality) state.playCache.delete(cacheKey);
       const curSec = (!isNaN(v.currentTime) && v.currentTime > 3) ? v.currentTime : 0;
 
       if ((state.retryCount || 0) < 2) {
         state.retryCount = (state.retryCount || 0) + 1;
-        if (state.quality === "1080p" && (state.retryCount >= 2 || reason === "加载超时")) {
-          state.quality = "720p";
-          localStorage.setItem("hg_quality", "720p");
-          document.getElementById("qualityLabel").textContent = "720p";
-          toast(`1080p ${reason}，已自动切换 720p 流畅播放`);
+        if (fallbackQuality) {
+          adaptiveQuality = fallbackQuality;
+          adaptiveQualityUntil = Date.now() + 120000;
+          toast(`视频缓冲较慢，切到 ${fallbackQuality} 继续播放`);
         } else {
           toast(`视频${reason}，正在重试 (${state.retryCount}/2)...`);
         }
         setTimeout(() => {
-          if (state.episodes[state.epIdx]?.videoId === ep.videoId) {
-            playEpisode(state.epIdx, curSec, true);
+          if (seq === playSeq && state.episodes[state.epIdx]?.videoId === ep.videoId) {
+            playEpisode(state.epIdx, curSec, true, {
+              quality: fallbackQuality || quality,
+              reusePlayInfo: Boolean(fallbackQuality),
+            });
           }
         }, 500);
       } else {
+        v.pause();
         setLoading(false);
         posterOverlay.classList.add("show");
         syncCenterIcon();
@@ -1745,35 +1855,44 @@
         toast(`播放${reason}，请点击播放重试或切换画质`);
       }
     }
-    function startStallWatch(v) {
-      if (v !== player || v.paused || !v.src) return;
+    function canWatchPlayback(v) {
+      return v === player && playerSourceSeq === playSeq && failedPlaybackSeq !== playSeq
+        && !v.paused && !v.ended && !document.hidden && Boolean(v.src);
+    }
+    function startStallWatch(v, reset = false) {
+      if (!canWatchPlayback(v) || (stallTimer && !reset)) return;
       clearStallWatch();
-      if (!slowHintShown && state.quality === "1080p") {
+      const seq = playSeq;
+      stallPosition = v.currentTime;
+      const stillWatching = () => seq === playSeq && canWatchPlayback(v);
+      if (parseInt(activeMediaQuality, 10) >= 1080) {
         slowHintTimer = setTimeout(() => {
-          if (v === player && !v.paused && v.readyState < 3 && !slowHintShown) {
-            slowHintShown = true;
-            setLoading(true, "1080p 缓冲较慢，即将自动切 720p");
-            toast("1080p 缓冲较慢，即将自动切 720p");
+          if (stillWatching() && !state.seeking && v.currentTime === stallPosition) {
+            setLoading(true, "视频缓冲较慢，正在等待数据");
           }
         }, 5000);
       }
-      const timeoutMs = state.quality === "1080p" ? 12000 : 25000;
+      const timeoutMs = parseInt(activeMediaQuality, 10) >= 1080 ? 8000 : 12000;
       stallTimer = setTimeout(() => {
-        if (v === player && !v.paused && v.readyState < 3) {
-          handlePlayerFailure(v, "加载超时");
-        }
+        stallTimer = 0;
+        if (!stillWatching()) return;
+        if (state.seeking || v.currentTime !== stallPosition) startStallWatch(v);
+        else handlePlayerFailure(v, "加载超时");
       }, timeoutMs);
     }
 
     players.forEach(v => {
+      v.addEventListener("play", () => startStallWatch(v));
       v.addEventListener("waiting", () => {
-        if (v === player) {
+        if (canWatchPlayback(v)) {
+          if (preloadAbort && !state.preloadState.ready) clearPreload();
           setLoading(true, hasFirstFrame ? "正在缓冲..." : undefined);
           startStallWatch(v);
         }
       });
       v.addEventListener("stalled", () => {
-        if (v === player && !v.paused) {
+        if (canWatchPlayback(v)) {
+          if (preloadAbort && !state.preloadState.ready) clearPreload();
           setLoading(true, hasFirstFrame ? "网络波动，缓冲中..." : undefined);
           startStallWatch(v);
         }
@@ -1791,10 +1910,9 @@
         }
       });
       v.addEventListener("playing", () => {
-        if (v !== player) return;
+        if (v !== player || playerSourceSeq !== playSeq || failedPlaybackSeq === playSeq) return;
         hasFirstFrame = true;
-        clearStallWatch();
-        state.retryCount = 0;
+        startStallWatch(v);
         state.pendingAutoPlay = false;
         setLoading(false);
         posterOverlay.classList.remove("show");
@@ -1812,10 +1930,14 @@
         syncCenterIcon();
         showUI(false);
       });
-      v.addEventListener("seeked", () => { if (v === player) syncMediaPosition(v); });
+      v.addEventListener("seeked", () => {
+        if (v !== player) return;
+        startStallWatch(v, true);
+        syncMediaPosition(v);
+      });
       v.addEventListener("canplay", () => {
         if (v === player) {
-          clearStallWatch();
+          if (playerSourceSeq !== playSeq || failedPlaybackSeq === playSeq) return;
           setLoading(false);
           if (state.pendingAutoPlay && state.userInteracted && v.paused) {
             v.play().catch(() => posterOverlay.classList.add("show"));
@@ -1838,8 +1960,12 @@
         syncMediaPosition(v);
       });
       v.addEventListener("timeupdate", () => {
-        if (v !== player || state.seeking || !v.duration) return;
-        clearStallWatch();
+        if (v !== player || playerSourceSeq !== playSeq || failedPlaybackSeq === playSeq
+            || state.seeking || !v.duration) return;
+        if (v.currentTime > stallPosition && !v.paused && spinner.classList.contains("show")) {
+          setLoading(false);
+        }
+        if (!stallTimer || v.currentTime > stallPosition) startStallWatch(v, true);
         const pct = (v.currentTime / v.duration) * 100;
         seekBar.value = pct;
         updateSeekFill(pct);
@@ -1878,10 +2004,10 @@
         }
       });
       v.addEventListener("ended", () => {
-        if (v !== player) return;
+        if (v !== player || playerSourceSeq !== playSeq || failedPlaybackSeq === playSeq) return;
         clearStallWatch();
         nextHint.classList.remove("show");
-        if (v.duration > 8 && v.currentTime < v.duration - 2.5 && (state.retryCount || 0) < 2) {
+        if (v.duration > 8 && v.currentTime < v.duration - 2.5) {
           handlePlayerFailure(v, "意外中断");
           return;
         }
@@ -1920,8 +2046,8 @@
       e.stopPropagation();
       unlockPlayers();
       posterOverlay.classList.remove("show");
-      if ((!player.getAttribute("src") || player.error) && state.episodes.length) {
-        playEpisode(state.epIdx);
+      if ((!player.getAttribute("src") || player.error || failedPlaybackSeq === playSeq) && state.episodes.length) {
+        playEpisode(state.epIdx, playerSourceSeq === playSeq ? player.currentTime : state.pendingSeekSec);
         return;
       }
       state.pendingAutoPlay = true;
@@ -1937,8 +2063,8 @@
       unlockPlayers();
       if (player.paused) {
         posterOverlay.classList.remove("show");
-        if ((!player.getAttribute("src") || player.error) && state.episodes.length) {
-          playEpisode(state.epIdx);
+        if ((!player.getAttribute("src") || player.error || failedPlaybackSeq === playSeq) && state.episodes.length) {
+          playEpisode(state.epIdx, playerSourceSeq === playSeq ? player.currentTime : state.pendingSeekSec);
           return;
         }
         state.pendingAutoPlay = true;
@@ -2016,7 +2142,7 @@
     // Tap video to toggle UI, double-tap to play/pause, long-press 2.0x, vertical swipe (feed), horizontal swipe (seek)
     const seekHud = document.getElementById("seekHud");
     let touchStartY = 0, touchStartX = 0, moved = false, pressTimer = 0, lastTap = 0;
-    let hSeeking = false, hStartSec = 0, hTargetSec = 0, vDragging = false, vLastDy = 0;
+    let hSeeking = false, hStartSec = 0, hTargetSec = 0, vDragging = false, vLastDy = 0, swipeWarmed = false;
     function setSwipeOffset(y, animate) {
       const tr = animate ? "transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)" : "none";
       player.style.transition = tr;
@@ -2053,6 +2179,7 @@
       hSeeking = false;
       vDragging = false;
       vLastDy = 0;
+      swipeWarmed = false;
       state.longPressing = false;
       clearTimeout(pressTimer);
       pressTimer = setTimeout(() => {
@@ -2087,6 +2214,10 @@
       } else if (!hSeeking && (vDragging || (Math.abs(dy) > 16 && Math.abs(dy) > Math.abs(dx) * 1.25))) {
         vDragging = true;
         vLastDy = dy;
+        if (dy < -36 && !swipeWarmed) {
+          swipeWarmed = true;
+          warmNextPlayInfo();
+        }
         setSwipeOffset(Math.max(-140, Math.min(140, dy * 0.42)), false);
       }
     }, { passive: true });
@@ -2270,7 +2401,8 @@
     // Quality
     const qualities = ["1080p", "720p", "540p"];
     document.getElementById("btnQuality").addEventListener("click", () => {
-      const idx = (qualities.indexOf(state.quality) + 1) % qualities.length;
+      const idx = (qualities.indexOf(activeMediaQuality || state.quality) + 1) % qualities.length;
+      adaptiveQualityUntil = 0;
       state.quality = qualities[idx];
       localStorage.setItem("hg_quality", state.quality);
       document.getElementById("qualityLabel").textContent = state.quality;
@@ -2744,6 +2876,8 @@
 
     // Flush current progress when backgrounding or closing PWA/tab
     document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearStallWatch();
+      else startStallWatch(player);
       if (document.hidden && player && !isNaN(player.currentTime)) {
         saveHistory(player.currentTime);
         pushCloudSync(false);

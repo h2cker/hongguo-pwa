@@ -10,6 +10,9 @@ import java.security.*;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.*;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
@@ -36,6 +39,52 @@ public class V5Signer {
     static final byte[] KDF_SALT = HongguoV5.hex("4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58");
     static final SecureRandom RANDOM = new SecureRandom();
     static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build();
+    private static final Pattern BUSINESS_CODE = Pattern.compile(
+        "[{,]\\s*\"(status_code|statusCode|error_code|err_no|errno|code)\"\\s*:\\s*\"?(-?\\d{1,9})\"?\\s*(?=[,}])");
+    private static final Pattern BUSINESS_MESSAGE = Pattern.compile(
+        "[{,]\\s*\"(status_msg|status_message|error_msg|error_message|errmsg|message|msg|error)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+    private static final Pattern ID_OR_TOKEN = Pattern.compile(
+        "\\d{8,}|[A-Za-z0-9_+/=-]{16,}|https?://\\S+");
+
+    private static HttpResponse<byte[]> sendUpstream(HttpRequest request)
+            throws IOException, InterruptedException {
+        URI uri = request.uri();
+        String endpoint = request.method() + " " + uri.getHost() + uri.getRawPath();
+        long start = System.nanoTime();
+        HttpResponse<byte[]> response;
+        try {
+            response = HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        } catch (IOException | InterruptedException e) {
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            System.err.printf("[v5-upstream] %s error=%s elapsed_ms=%d%n",
+                endpoint, e.getClass().getSimpleName(), elapsedMs);
+            throw e;
+        }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        System.err.printf("[v5-upstream] %s status=%d body_bytes=%d elapsed_ms=%d%n",
+            endpoint, response.statusCode(), response.body().length, elapsedMs);
+        return response;
+    }
+
+    private static void logDeviceResult(String operation, String text, String... identifiers) {
+        StringJoiner codes = new StringJoiner(", ", "{", "}");
+        Matcher code = BUSINESS_CODE.matcher(text);
+        while (code.find()) {
+            codes.add(code.group(1) + "=" + code.group(2));
+        }
+        StringJoiner messages = new StringJoiner(", ", "{", "}");
+        Matcher message = BUSINESS_MESSAGE.matcher(text);
+        while (message.find()) {
+            String safe = message.group(2);
+            for (String identifier : identifiers) {
+                if (!identifier.isEmpty()) safe = safe.replace(identifier, "[redacted]");
+            }
+            safe = safe.replaceAll("\\\\(?:u[0-9a-fA-F]{4}|.)|\\p{Cntrl}", "?");
+            safe = ID_OR_TOKEN.matcher(safe).replaceAll("[redacted]");
+            messages.add(message.group(1) + "=" + safe);
+        }
+        System.err.printf("[v5-device] %s codes=%s messages=%s%n", operation, codes, messages);
+    }
 
     static byte[] sha512(byte[] d) throws Exception { return MessageDigest.getInstance("SHA-512").digest(d); }
     static byte[] aesCbc(byte[] data, byte[] key, byte[] iv) throws Exception {
@@ -105,14 +154,19 @@ public class V5Signer {
             .header("x-ss-stub", HongguoV5.hexText(HongguoV5.md5(body)).toUpperCase())
             .POST(HttpRequest.BodyPublishers.ofByteArray(body))
             .build();
-        HttpResponse<byte[]> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> resp = sendUpstream(req);
         String text = new String(gunzip(resp.body()), StandardCharsets.UTF_8);
         String devId = extractStr(text, "device_id_str");
         if (devId.isEmpty()) devId = extractNum(text, "device_id");
         String iid = extractStr(text, "install_id_str");
         if (iid.isEmpty()) iid = extractNum(text, "install_id");
-        if (devId.isEmpty() || iid.isEmpty()) throw new IOException("register failed: " + text);
         String egdi = extractStr(text, "klink_egdi");
+        logDeviceResult("device_register", text, devId, iid, cdid, egdi, HongguoV5.hexText(openudid));
+        System.err.printf("[v5-device] device_register device_id_present=%b install_id_present=%b%n",
+            !devId.isEmpty(), !iid.isEmpty());
+        if (devId.isEmpty() || iid.isEmpty()) {
+            throw new IOException("register response missing device or install ID");
+        }
         // Best-effort device activation (app_alert_check) required by upstream
         try {
             String activateUrl = "https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/?aid=8662&app_name=novelread&channel=update_64"
@@ -124,7 +178,9 @@ public class V5Signer {
                 .header("Accept", "application/json")
                 .GET()
                 .build();
-            HTTP.send(actReq, HttpResponse.BodyHandlers.discarding());
+            HttpResponse<byte[]> actResp = sendUpstream(actReq);
+            String actText = new String(gunzip(actResp.body()), StandardCharsets.UTF_8);
+            logDeviceResult("app_alert_check", actText, devId, iid, cdid, egdi);
         } catch (Exception ignored) {}
         return new String[]{ devId, iid, cdid, egdi };
     }
@@ -177,7 +233,7 @@ public class V5Signer {
         for (Map.Entry<String, String> e : signed.headers.entrySet()) {
             b.header(e.getKey(), e.getValue());
         }
-        HttpResponse<byte[]> resp = HTTP.send(b.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> resp = sendUpstream(b.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new IOException("HTTP " + resp.statusCode());
         }
@@ -202,7 +258,7 @@ public class V5Signer {
         for (Map.Entry<String, String> e : signed.headers.entrySet()) {
             b.header(e.getKey(), e.getValue());
         }
-        HttpResponse<byte[]> resp = HTTP.send(b.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> resp = sendUpstream(b.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new IOException("HTTP " + resp.statusCode());
         }
@@ -304,7 +360,7 @@ public class V5Signer {
         for (Map.Entry<String, String> e : signed.headers.entrySet()) {
             b.header(e.getKey(), e.getValue());
         }
-        HttpResponse<byte[]> resp = HTTP.send(b.GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> resp = sendUpstream(b.GET().build());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new IOException("HTTP " + resp.statusCode());
         }

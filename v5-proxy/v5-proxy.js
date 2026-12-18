@@ -33,6 +33,7 @@ try {
 
 const playInfoCache = new Map();
 const playInfoInFlight = new Map();
+const playInfoFailures = new Map();
 const staticRpcCache = new Map();
 const mediaTokens = new Map();
 const downloadInFlight = new Map();
@@ -185,7 +186,7 @@ function setPlayCache(videoId, entry) {
   playInfoCache.set(videoId, entry);
 }
 
-function getPlayCache(videoId, preferredQuality = '') {
+function getPlayCache(videoId) {
   const cached = playInfoCache.get(videoId);
   if (!cached) return null;
   const expiresAt = cached.expiresAt || (cached.ts + PLAY_TTL_MS);
@@ -193,19 +194,19 @@ function getPlayCache(videoId, preferredQuality = '') {
     playInfoCache.delete(videoId);
     return null;
   }
-  if (cached.source === 'v5' && cached.data && Array.isArray(cached.data.qualities)) {
-    const targetQ = cached.data.qualities.find((q) => q.name === preferredQuality)
-      || cached.data.qualities[cached.data.qualities.length - 1];
-    if (targetQ) {
-      const tok = targetQ.url.replace('/v5media/', '');
-      const ent = mediaTokens.get(tok);
-      if (ent) ensureMediaFile(tok, ent).catch(() => {});
-    }
-  }
   return cached;
 }
 
-async function resolvePlayInfoV5(videoId, preferredQuality = '') {
+function preparePreferredMedia(entry, preferredQuality) {
+  if (entry.source !== 'v5') return;
+  const { qualities } = entry.data;
+  const target = qualities.find((quality) => quality.name === preferredQuality) || qualities.at(-1);
+  const token = target.url.slice('/v5media/'.length);
+  const media = mediaTokens.get(token);
+  if (media) ensureMediaFile(token, media).catch(() => {});
+}
+
+async function resolvePlayInfoV5(videoId) {
   const rawBuf = await httpGetBuffer(`${SIGNER_URL}/playinfo?vid=${encodeURIComponent(videoId)}`, {}, 4, 15000);
   const json = JSON.parse(rawBuf.toString('utf8'));
   const code = json.code !== undefined ? json.code : (json.Code !== undefined ? json.Code : 0);
@@ -290,17 +291,7 @@ async function resolvePlayInfoV5(videoId, preferredQuality = '') {
   const expiresAt = expireSec > (Date.now() / 1000) + 180
     ? Math.min(expireSec * 1000 - 120 * 1000, Date.now() + 2 * 3600 * 1000)
     : Date.now() + PLAY_TTL_MS;
-  const result = { videoId, qualities, expiresAt };
-
-  // Eagerly start downloading & decrypting the user's preferred quality (or highest)
-  const eagerQ = qualities.find(q => q.name === preferredQuality) || qualities[qualities.length - 1];
-  if (eagerQ) {
-    const eagerTok = eagerQ.url.replace('/v5media/', '');
-    const eagerEnt = mediaTokens.get(eagerTok);
-    if (eagerEnt) ensureMediaFile(eagerTok, eagerEnt).catch(() => {});
-  }
-
-  return result;
+  return { videoId, qualities, expiresAt };
 }
 
 function httpRangeProbe(url, headers = {}, redirects = 4, timeoutMs = 3500) {
@@ -815,11 +806,24 @@ let v5CooldownUntil = 0;
 let v5FailStreak = 0;
 let sdcCooldownUntil = 0;
 let sdcCooldownMsg = '';
+let preloadPausedUntil = 0;
 const V5_BACKOFF_MS = [15 * 1000, 60 * 1000, 3 * 60 * 1000];
-async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '', forceRefresh = false) {
-  const cached = !forceRefresh ? getPlayCache(videoId, preferredQuality) : null;
+const V5_HEDGE_DELAY_MS = 600;
+const PLAYINFO_RETRY_DELAY_MS = 3000;
+const PRELOAD_PAUSE_MS = 15000;
+async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) {
+  const pending = playInfoInFlight.get(videoId);
+  if (pending) return pending;
+  const now = Date.now();
+  if (preload && (playInfoInFlight.size || now < preloadPausedUntil)) {
+    throw Object.assign(new Error('当前播放优先，预热已暂停'), { code: 'PRELOAD_DEFERRED' });
+  }
+  const cached = !forceRefresh ? getPlayCache(videoId) : null;
   if (cached) return cached;
-  if (!forceRefresh && playInfoInFlight.has(videoId)) return playInfoInFlight.get(videoId);
+  const recentError = playInfoFailures.get(videoId);
+  if (recentError && now < recentError.retryAt) throw recentError;
+  playInfoFailures.delete(videoId);
+  if (forceRefresh) playInfoCache.delete(videoId);
 
   const p = (async () => {
     const trySdc = async () => {
@@ -830,9 +834,8 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '', 
         const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
         sdcCooldownUntil = 0;
         sdcCooldownMsg = '';
-        const entry = { data: upstreamData, source: 'sdc-fallback', ts: Date.now(), expiresAt: Date.now() + 25 * 60 * 1000 };
-        setPlayCache(videoId, entry);
-        return entry;
+        const ts = Date.now();
+        return { data: upstreamData, source: 'sdc-fallback', ts, expiresAt: ts + 25 * 60 * 1000 };
       } catch (err) {
         const m = String((err && err.message) || err || '');
         const match = m.match(/预计约\s*(\d+)\s*秒后/);
@@ -847,14 +850,12 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '', 
     const tryV5 = async () => {
       if (Date.now() < v5CooldownUntil) throw new Error('v5 cooldown');
       try {
-        const v5Data = await resolvePlayInfoV5(videoId, preferredQuality);
+        const v5Data = await resolvePlayInfoV5(videoId);
         v5FailStreak = 0;
         v5CooldownUntil = 0;
         const expiresAt = v5Data.expiresAt || (Date.now() + PLAY_TTL_MS);
         delete v5Data.expiresAt;
-        const entry = { data: v5Data, source: 'v5', ts: Date.now(), expiresAt };
-        setPlayCache(videoId, entry);
-        return entry;
+        return { data: v5Data, source: 'v5', ts: Date.now(), expiresAt };
       } catch (v5Err) {
         const v5Msg = String((v5Err && v5Err.message) || v5Err || '');
         if (!v5Msg.includes('bytevc2')) {
@@ -868,26 +869,40 @@ async function resolvePlayInfoUnified(seriesId, videoId, preferredQuality = '', 
       }
     };
 
+    let v5Timer;
+    let startV5;
+    const v5Attempt = new Promise((resolve, reject) => {
+      startV5 = () => {
+        clearTimeout(v5Timer);
+        v5Timer = undefined;
+        tryV5().then(resolve, reject);
+      };
+      v5Timer = setTimeout(startV5, V5_HEDGE_DELAY_MS);
+    });
+    const sdcAttempt = trySdc().catch(err => {
+      if (v5Timer) startV5();
+      throw err;
+    });
     try {
-      // Race ShortDramaCat (20-160ms when healthy) and V5Signer concurrently
-      return await Promise.any([trySdc(), tryV5()]);
+      const entry = await Promise.any([sdcAttempt, v5Attempt]);
+      setPlayCache(videoId, entry);
+      return entry;
     } catch (aggErr) {
       const errs = (aggErr && aggErr.errors) || [aggErr];
       const bytevc2Err = errs.find((e) => String((e && e.message) || '').includes('bytevc2'));
       if (bytevc2Err) throw bytevc2Err;
       const errMsgs = errs.map((e) => String((e && e.message) || e || ''));
       const cooldownMsg = errMsgs.find((m) => m.includes('暂无可切换') || m.includes('秒后可注册') || m.includes('冷却'));
-      if (cooldownMsg) throw new Error(cooldownMsg);
-      const rotated = errMsgs.some((m) => m.includes('已自动切换设备身份'));
-      if (rotated) {
-        try {
-          return await trySdc();
-        } catch (err2) {
-          const m2 = String((err2 && err2.message) || err2 || '');
-          if (m2.includes('bytevc2') || m2.includes('暂无可切换') || m2.includes('秒后可注册')) throw err2;
-        }
-      }
-      throw new Error('播放通道繁忙，正在自动恢复，请稍候重试');
+      const failedAt = Date.now();
+      preloadPausedUntil = failedAt + PRELOAD_PAUSE_MS;
+      const error = new Error(cooldownMsg || '播放通道繁忙，暂时无法获取播放地址');
+      error.code = 'PLAYINFO_UNAVAILABLE';
+      error.retryAt = Math.max(failedAt + PLAYINFO_RETRY_DELAY_MS, sdcCooldownUntil);
+      if (playInfoFailures.size >= 100) playInfoFailures.delete(playInfoFailures.keys().next().value);
+      playInfoFailures.set(videoId, error);
+      throw error;
+    } finally {
+      clearTimeout(v5Timer);
     }
   })().finally(() => {
     playInfoInFlight.delete(videoId);
@@ -998,14 +1013,21 @@ const server = http.createServer(async (req, res) => {
         const videoId = String(parsed.args[1]);
         const prefQ = parsed.args[2] ? String(parsed.args[2]) : '';
         const forceRefresh = Boolean(parsed.args[3]);
+        const preload = parsed.args[4] === 'preload';
         try {
-          const resolved = await resolvePlayInfoUnified(seriesId, videoId, prefQ, forceRefresh);
+          const resolved = await resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload);
+          if (!preload) preparePreferredMedia(resolved, prefQ);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, data: resolved.data, source: resolved.source }));
           return;
         } catch (err) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: (err && err.message) || '播放通道繁忙，正在自动恢复，请稍候重试' }));
+          res.end(JSON.stringify({
+            ok: false,
+            error: err.message || '播放通道繁忙，暂时无法获取播放地址',
+            code: err.code,
+            retryAfterMs: err.retryAt ? Math.max(0, err.retryAt - Date.now()) : undefined,
+          }));
           return;
         }
       }
