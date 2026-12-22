@@ -714,7 +714,7 @@ async function callUpstreamPlayInfo(seriesId, videoId) {
   let lastErr = null;
   for (const node of candidates) {
     try {
-      const parsed = await callNodeRpc(node, 'PlayInfo', [seriesId, videoId], 12000);
+      const parsed = await callNodeRpc(node, 'PlayInfo', [seriesId, videoId], 8000);
       if (!parsed || !parsed.ok || !parsed.data || !Array.isArray(parsed.data.qualities) || !parsed.data.qualities.length) {
         throw new Error((parsed && parsed.error) || 'empty upstream qualities');
       }
@@ -744,6 +744,9 @@ async function callUpstreamPlayInfo(seriesId, videoId) {
       if (match || m.includes('暂无可切换') || m.includes('冷却')) {
         const sec = match ? parseInt(match[1], 10) : 10;
         node.cooldownUntil = Date.now() + Math.min(Math.max(sec, 5), 20) * 1000;
+        node.cooldownMsg = m;
+      } else if (m.includes('空响应') || m.includes('暂不可用')) {
+        node.cooldownUntil = Date.now() + 8000;
         node.cooldownMsg = m;
       } else if (m.includes('timeout') || m.includes('ECONNREFUSED')) {
         node.cooldownUntil = Date.now() + 5000;
@@ -933,7 +936,7 @@ let sdcCooldownUntil = 0;
 let sdcCooldownMsg = '';
 let preloadPausedUntil = 0;
 const V5_BACKOFF_MS = [15 * 1000, 60 * 1000, 3 * 60 * 1000];
-const V5_HEDGE_DELAY_MS = 600;
+const V5_HEDGE_DELAY_MS = 2500;
 const PLAYINFO_RETRY_DELAY_MS = 3000;
 const PRELOAD_PAUSE_MS = 15000;
 async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) {

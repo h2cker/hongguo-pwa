@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **多端兼容性** | 只适配单一平台，iPhone 经常加密流/`bytevc2` 黑屏 | **全平台通吃 + 深度适配 iOS**：iOS / Android / PC 浏览器开箱即看；服务端自动过滤 `bytevc2/h266`，`ffmpeg` 解密 + `+faststart` 重封装，原生支持 `HTTP 206` 任意拖拽 |
 | **切集/切剧延迟** | 播完才开始请求下一集，转圈等待 5~10 秒 | **双级预热 + 滑动预热**：起播 2 秒即在后台提前预热下一集/下一部，上滑手势即时预热；单条 `15MB` 内存 Blob 上限保护防 iOS 内存吃紧，大文件自动走服务端 `206` 流式秒播 |
-| **通道稳定性** | 单一接口异常或限流即报错黑屏 | **3 槽位家庭多账号池 + 双路对冲容灾**：支持页面内扫码绑定最多 3 个 `ShortDramaCat` 实例账号（已登录优先轮询 + 冷却自动切换）；主路超过 `600ms` 自动并发 `V5` 对冲，主路快返回立即取消冗余对冲 |
+| **通道稳定性** | 单一接口异常或限流即报错黑屏 | **3 槽位家庭多账号池 + 双路对冲容灾**：支持页面内扫码绑定最多 3 个 `ShortDramaCat` 实例账号（已登录优先轮询 + 冷却自动切换）；主路超过 `2500ms` 自动并发 `V5` 对冲，主路快返回立即取消冗余对冲 |
 | **接口响应速度** | 每次点剧、搜索都重新请求上游 | **全链路多级缓存**：详情/搜索/榜单/分类 5 分钟服务端缓存 + Nginx `upstream keepalive 32` 长连接复用 + `SeriesDetail` 双路并发竞速 |
 | **刷剧体验** | 每次刷新推荐重复度高，交互生硬 | **原生 App 级竖屏交互**：随机推荐防重复、上下滑换剧/切集、长按 2x 倍速（已修复 iOS 系统放大镜）、锁屏防误触、顶部 `内网`/`外网` 标识、追剧同步与断点续播 |
 
@@ -52,7 +52,7 @@ git clone https://github.com/h2cker/hongguo-pwa.git && cd hongguo-pwa && bash st
   - 提示：多容器部署建议在 `docker-compose.yml` 中为 `v5-proxy` 固定 Docker 静态 IP，防止容器重建后 `ShortDramaCat` 按来源 IP 识别的登录态丢失。
 - **双路智能调度（主路优先 + 对冲兜底）**：
   - **主通道（`ShortDramaCat` 账号池）**：优先走健康已登录槽位获取 `PlayInfo`（通过 `/sdcmedia/<slot>/media/...` 代理流式输出），同时 `RecommendTab` / `Search` / `RankPanel` 也优先路由到健康已登录槽位；
-  - **对冲备用通道（`V5`）**：主路超过 `600ms` 未返回或失败时自动启动 `V5Signer`（支持多接口节点切换与设备槽位热轮换）并发竞速；主路快返回时立即取消对冲定时器，零多余上游请求；
+  - **对冲备用通道（`V5`）**：主路超过 `2500ms` 未返回或失败时自动启动 `V5Signer`（支持多接口节点切换与设备槽位热轮换）并发竞速；主路快返回时立即取消对冲定时器，零多余上游请求；
   - **`SeriesDetail` 双路竞速**：并发请求 `ShortDramaCat` 与 `V5` 详情接口，先返回者直接生效，消除单路 `110001` 报错延迟；
   - **前端自愈**：遇 `502` 或通道繁忙自动重试，高清缓冲超时自动切 `720p` 续播，遇 `bytevc2` 不兼容剧集自动跳过。
 - **低延迟预加载架构**：
@@ -75,7 +75,7 @@ iPhone Safari / PWA
               ├── /api/, /v5media/, /sdcmedia/<slot>/ ──▶ ┌────────────────────────────────────┐
               │                                           │  v5-proxy (Node.js :9589)          │
               │                                           │   ├─ 3 槽位账号池轮询 & 故障转移    │
-              │                                           │   ├─ V5Signer (Java :9590) 600ms对冲  │
+              │                                           │   ├─ V5Signer (Java :9590) 2.5s对冲  │
               │                                           │   └─ ffmpeg 解密 +faststart 缓存    │
               │                                           └─────────────────┬──────────────────┘
               │                                                             │ UPSTREAM_APIS
@@ -87,9 +87,9 @@ iPhone Safari / PWA
 ```
 
 ### 上游架构与二进制说明
-- `shortdramacat` 服务使用上游项目 [kiroswu/hongguo-shortdramabox](https://github.com/kiroswu/hongguo-shortdramabox) 发布的 Linux 独立二进制（`start.sh` / `start.bat` 默认拉取 `v0.9.2`，也支持手动替换为新版如 `v0.9.12`）：
-  - `x86_64 / amd64`：`ShortDramaCat-v0.9.2-x86_64-linux`
-  - `aarch64 / arm64`（含 Apple Silicon Mac Docker、树莓派、ARM NAS）：`ShortDramaCat-v0.9.2-aarch64-linux`
+- `shortdramacat` 服务使用上游项目 [kiroswu/hongguo-shortdramabox](https://github.com/kiroswu/hongguo-shortdramabox) 发布的 Linux 独立二进制（`v0.10.0`）：
+  - `x86_64 / amd64`：`ShortDramaCat-v0.10.0-x86_64-linux`
+  - `aarch64 / arm64`（含 Apple Silicon Mac Docker、树莓派、ARM NAS）：`ShortDramaCat-v0.10.0-aarch64-linux`
 - 本仓库不直接打包上游二进制文件，`start.sh` / `start.bat` 会在首次运行时自动按架构下载并准备就绪。
 
 ---
