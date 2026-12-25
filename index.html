@@ -388,6 +388,18 @@
       height: 42px; padding: 0 18px; border-radius: 12px; border: none;
       background: var(--accent); color: #fff; font-size: 14px; font-weight: 600; cursor: pointer;
     }
+    .plat-bar { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 0 8px; flex-shrink: 0; }
+    .plat-bar::-webkit-scrollbar { display: none; }
+    .plat-pill {
+      height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.78);
+      font-size: 12px; font-weight: 600; white-space: nowrap; flex-shrink: 0; cursor: pointer;
+    }
+    .plat-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .plat-tag {
+      display: inline-flex; align-items: center; padding: 1px 5px; border-radius: 4px;
+      font-size: 10px; font-weight: 700; line-height: 1.2; color: #fff; margin-right: 5px; vertical-align: middle;
+    }
     .lib-tabs { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; flex-shrink: 0; padding: 2px 0; }
     .lib-tabs::-webkit-scrollbar { display: none; }
     .lib-tabs:empty { display: none; }
@@ -634,13 +646,14 @@
     <div class="sheet">
       <div class="sheet-grabber"></div>
       <div class="sheet-head">
-        <div class="sheet-title">搜索短剧</div>
+        <div class="sheet-title">聚合搜索短剧</div>
         <button class="sheet-close" data-close="searchSheet">✕</button>
       </div>
       <div class="search-box">
         <input type="search" class="search-input" id="searchInput" placeholder="输入剧名、演员或关键词..." enterkeyhint="search" />
         <button class="search-go" id="searchGo">搜索</button>
       </div>
+      <div class="plat-bar" id="searchPlatBar"></div>
       <div class="suggest-list" id="suggestList"></div>
       <div class="sheet-body">
         <div class="drama-list" id="searchList"></div>
@@ -2598,9 +2611,57 @@
       playEpisode(state.epIdx - 1);
     });
 
-    // Search + Suggest + Pagination
-    let searchKw = "", searchCursor = 0, searchItems = [];
+    // Search + Multi-source Aggregate + Suggest + Pagination
+    const PLATFORM_META = {
+      hongguo: { label: "红果", color: "#ff3b4e" },
+      hema: { label: "河马", color: "#8b46e8" },
+      xifan: { label: "喜番", color: "#0fa3b5" },
+      huolong: { label: "火龙", color: "#2563eb" },
+    };
+    function getItemPlatform(item) {
+      if (item && item.platform && PLATFORM_META[item.platform]) return item.platform;
+      const id = String((item && item.id) || "");
+      const m = /^(hema|xifan|huolong):/.exec(id);
+      return m ? m[1] : (item && item.platform ? String(item.platform) : "");
+    }
+    let searchKw = "", searchCursor = 0, searchItems = [], searchPlatform = "all", searchHasMore = false;
+    function renderSearchPlatBar() {
+      const bar = document.getElementById("searchPlatBar");
+      if (!bar) return;
+      const counts = { all: searchItems.length };
+      searchItems.forEach(it => {
+        const p = getItemPlatform(it) || "hongguo";
+        counts[p] = (counts[p] || 0) + 1;
+      });
+      const tabs = [{ id: "all", label: "全部" }, ...Object.entries(PLATFORM_META).map(([id, m]) => ({ id, label: m.label, color: m.color }))];
+      bar.innerHTML = "";
+      tabs.forEach(t => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "plat-pill" + (searchPlatform === t.id ? " active" : "");
+        if (searchPlatform === t.id && t.color) {
+          btn.style.background = t.color;
+          btn.style.borderColor = t.color;
+        }
+        const cnt = counts[t.id] || 0;
+        btn.textContent = searchItems.length ? `${t.label} (${cnt})` : t.label;
+        btn.onclick = () => {
+          searchPlatform = t.id;
+          renderSearchResults();
+        };
+        bar.appendChild(btn);
+      });
+    }
+    function renderSearchResults() {
+      renderSearchPlatBar();
+      const list = document.getElementById("searchList");
+      const filtered = searchPlatform === "all"
+        ? searchItems
+        : searchItems.filter(it => (getItemPlatform(it) || "hongguo") === searchPlatform);
+      renderDramaList(list, filtered, "searchSheet", false, searchHasMore ? () => doSearch(true) : null);
+    }
     document.getElementById("btnSearch").addEventListener("click", () => {
+      renderSearchPlatBar();
       openSheet("searchSheet");
       setTimeout(() => document.getElementById("searchInput").focus(), 140);
     });
@@ -2612,12 +2673,13 @@
       if (!kw) { sugEl.innerHTML = ""; return; }
       suggestTimer = setTimeout(async () => {
         try {
-          const list = await api("SearchSuggest", [kw]);
+          const list = await api("AggregateSearchSuggest", [kw]).catch(() => api("SearchSuggest", [kw]));
           sugEl.innerHTML = "";
-          (list || []).slice(0, 5).forEach(s => {
+          (list || []).slice(0, 6).forEach(s => {
             const div = document.createElement("div");
             div.className = "suggest-item";
-            div.textContent = s.word;
+            const pm = PLATFORM_META[s.platform];
+            div.innerHTML = `${pm ? `<span class="plat-tag" style="background:${pm.color}">${pm.label}</span>` : ""}${escHtml(s.word)}`;
             div.onclick = () => {
               document.getElementById("searchInput").value = s.word;
               sugEl.innerHTML = "";
@@ -2639,14 +2701,17 @@
         searchKw = kw;
         searchCursor = 0;
         searchItems = [];
-        list.innerHTML = "<div style='opacity:.6;padding:20px;text-align:center'>搜索中...</div>";
+        searchHasMore = false;
+        renderSearchPlatBar();
+        list.innerHTML = "<div style='opacity:.6;padding:20px;text-align:center'>多站源聚合搜索中...</div>";
       }
       try {
-        const res = await api("Search", [searchKw, searchCursor]);
+        const res = await api("AggregateSearch", [searchKw, searchCursor]).catch(() => api("Search", [searchKw, searchCursor]));
         const items = (res && res.items) || [];
         searchCursor = res.cursor || 0;
+        searchHasMore = Boolean(res && res.hasMore);
         searchItems.push(...items);
-        renderDramaList(list, searchItems, "searchSheet", false, res.hasMore ? () => doSearch(true) : null);
+        renderSearchResults();
       } catch (e) {
         list.innerHTML = `<div style='opacity:.6;padding:20px;text-align:center'>搜索失败: ${e.message}</div>`;
       }
@@ -2857,10 +2922,15 @@
       items.forEach(item => {
         const card = document.createElement("div");
         card.className = "drama-card";
+        const plat = getItemPlatform(item);
+        const pm = PLATFORM_META[plat];
+        const platBadge = (pm && (sheetId === "searchSheet" || plat !== "hongguo"))
+          ? `<span class="plat-tag" style="background:${pm.color}">${pm.label}</span>`
+          : "";
         card.innerHTML = `
           <img class="drama-cover" src="${escHtml(item.cover)}" loading="lazy" />
           <div class="drama-meta">
-            <div class="drama-name">${escHtml(item.title)}</div>
+            <div class="drama-name">${platBadge}${escHtml(item.title)}</div>
             <div class="drama-sub">${item._tag ? escHtml(item._tag) + " · " : ""}${item.episodeCount || 0}集 ${item.heat ? "· " + escHtml(item.heat) : ""} ${isLocal ? "· 看到第" + ((item.epIdx || 0) + 1) + "集" : ""}</div>
             <div class="drama-desc">${escHtml(item.intro)}</div>
           </div>

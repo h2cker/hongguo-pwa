@@ -849,6 +849,10 @@ function callUpstreamSeriesDetail(sid) {
   });
 }
 
+function isExternalPlatformId(id) {
+  return typeof id === 'string' && id.includes(':');
+}
+
 async function resolveSeriesDetailUnified(sid) {
   const cacheKey = `SeriesDetail:${sid}`;
   const hit = staticRpcCache.get(cacheKey);
@@ -857,11 +861,15 @@ async function resolveSeriesDetailUnified(sid) {
   }
   let data;
   try {
-    // Race ShortDramaCat and V5 detail concurrently so 110001 errors add zero delay
-    data = await Promise.any([
-      callUpstreamSeriesDetail(sid),
-      fetchSeriesDetailV5(sid),
-    ]);
+    if (isExternalPlatformId(sid)) {
+      data = await callUpstreamSeriesDetail(sid);
+    } else {
+      // Race ShortDramaCat and V5 detail concurrently so 110001 errors add zero delay
+      data = await Promise.any([
+        callUpstreamSeriesDetail(sid),
+        fetchSeriesDetailV5(sid),
+      ]);
+    }
   } catch (aggErr) {
     const errs = (aggErr && aggErr.errors) || [aggErr];
     throw new Error(errs.map((e) => (e && e.message) || e).join('; ') || '获取剧集详情失败');
@@ -954,6 +962,7 @@ async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) 
   if (forceRefresh) playInfoCache.delete(videoId);
 
   const p = (async () => {
+    const isExternal = isExternalPlatformId(seriesId) || isExternalPlatformId(videoId);
     const trySdc = async () => {
       const upstreamData = await callUpstreamPlayInfo(seriesId, videoId);
       sdcCooldownUntil = 0;
@@ -961,6 +970,11 @@ async function resolvePlayInfoUnified(seriesId, videoId, forceRefresh, preload) 
       const ts = Date.now();
       return { data: upstreamData, source: 'sdc-fallback', ts, expiresAt: ts + 25 * 60 * 1000 };
     };
+    if (isExternal) {
+      const entry = await trySdc();
+      setPlayCache(videoId, entry);
+      return entry;
+    }
     const tryV5 = async () => {
       if (Date.now() < v5CooldownUntil) throw new Error('v5 cooldown');
       try {
@@ -1204,8 +1218,8 @@ const server = http.createServer(async (req, res) => {
           return;
         }
       }
-      if (parsed && (parsed.method === 'FeedCategories' || parsed.method === 'RankPanel' || parsed.method === 'SearchSuggest' || parsed.method === 'Search')) {
-        const cacheKey = (parsed.method === 'SeriesDetail' || parsed.method === 'SearchSuggest' || parsed.method === 'Search')
+      if (parsed && (parsed.method === 'FeedCategories' || parsed.method === 'RankPanel' || parsed.method === 'SearchSuggest' || parsed.method === 'Search' || parsed.method === 'Platforms' || parsed.method === 'AggregateSearch' || parsed.method === 'AggregateSearchSuggest')) {
+        const cacheKey = (parsed.method === 'SeriesDetail' || parsed.method === 'SearchSuggest' || parsed.method === 'Search' || parsed.method === 'AggregateSearch' || parsed.method === 'AggregateSearchSuggest')
           ? `${parsed.method}:${Array.isArray(parsed.args) ? parsed.args.map(x => String(x || '')).join(':') : ''}`
           : parsed.method;
         const hit = staticRpcCache.get(cacheKey);
