@@ -1302,7 +1302,10 @@
         epIdx = state.episodes.length - 1;
       }
       updateFavUI();
-      document.getElementById("seriesTitle").textContent = state.series.title;
+      const titleEl = document.getElementById("seriesTitle");
+      const curPlat = getItemPlatform(state.series);
+      const curPm = PLATFORM_META[curPlat];
+      titleEl.innerHTML = (curPm && curPlat !== "hongguo" ? `<span class="plat-tag" style="background:${curPm.color}">${curPm.label}</span>` : "") + escHtml(state.series.title);
       document.getElementById("seriesIntro").textContent = state.series.intro || "";
       document.getElementById("seriesIntro").classList.remove("expanded");
       if (state.episodes.length <= 1 && (state.series.episodeCount || 0) > 1) {
@@ -1598,6 +1601,11 @@
           return;
         }
         state.preloadState.url = chosen.url;
+        if (chosen.hls || /\.m3u8(\?|$)/i.test(String(chosen.url || ""))) {
+          skippedPreloadKeys.add(key);
+          clearPreload();
+          return;
+        }
         // Pre-download next episode into a local Blob URL so AVPlayer switches in RAM with zero network pause
         preloadAbort = new AbortController();
         const res = await fetch(chosen.url, { signal: preloadAbort.signal });
@@ -2624,7 +2632,7 @@
       const m = /^(hema|xifan|huolong):/.exec(id);
       return m ? m[1] : (item && item.platform ? String(item.platform) : "");
     }
-    let searchKw = "", searchCursor = 0, searchItems = [], searchPlatform = "all", searchHasMore = false;
+    let searchKw = "", searchCursor = "", searchItems = [], searchPlatform = "all", searchHasMore = false;
     function renderSearchPlatBar() {
       const bar = document.getElementById("searchPlatBar");
       if (!bar) return;
@@ -2699,18 +2707,29 @@
       const list = document.getElementById("searchList");
       if (!loadMore) {
         searchKw = kw;
-        searchCursor = 0;
+        searchCursor = "";
         searchItems = [];
         searchHasMore = false;
         renderSearchPlatBar();
         list.innerHTML = "<div style='opacity:.6;padding:20px;text-align:center'>多站源聚合搜索中...</div>";
       }
       try {
-        const res = await api("AggregateSearch", [searchKw, searchCursor]).catch(() => api("Search", [searchKw, searchCursor]));
+        const res = await api("AggregateSearch", [searchKw, searchCursor]).catch(() => api("Search", [searchKw, Number(searchCursor) || 0]));
         const items = (res && res.items) || [];
-        searchCursor = res.cursor || 0;
+        searchCursor = (res && res.cursor != null) ? String(res.cursor) : "";
         searchHasMore = Boolean(res && res.hasMore);
-        searchItems.push(...items);
+        const seenIds = new Set(searchItems.map(x => String(x.id)));
+        items.forEach(it => {
+          const sid = String(it && it.id || "");
+          if (sid && !seenIds.has(sid)) {
+            seenIds.add(sid);
+            searchItems.push(it);
+          }
+        });
+        if (!loadMore && searchPlatform !== "all" && searchItems.length > 0) {
+          const hasMatch = searchItems.some(it => (getItemPlatform(it) || "hongguo") === searchPlatform);
+          if (!hasMatch) searchPlatform = "all";
+        }
         renderSearchResults();
       } catch (e) {
         list.innerHTML = `<div style='opacity:.6;padding:20px;text-align:center'>搜索失败: ${e.message}</div>`;
@@ -2795,13 +2814,26 @@
     async function loadRank(loadMore = false) {
       const list = document.getElementById("rankList");
       if (!loadMore) {
-        rankCursor = 0;
+        rankCursor = rankCatId === "aggregate" ? "" : 0;
         rankItems = [];
         list.innerHTML = "<div style='opacity:.6;padding:20px;text-align:center'>加载榜单中...</div>";
       }
       try {
-        const fbQuery = getRankFallbackQuery();
         let res = null;
+        if (rankCatId === "aggregate") {
+          const method = rankId === "agg_new" ? "AggregateNewSeries" : "AggregateRank";
+          res = await api(method, [String(rankCursor || "")]);
+          const items = (res && res.items) || [];
+          rankCursor = (res && res.cursor != null) ? String(res.cursor) : "";
+          const seenIds = new Set(rankItems.map(x => String(x.id)));
+          items.forEach(it => {
+            const sid = String(it && it.id || "");
+            if (sid && !seenIds.has(sid)) { seenIds.add(sid); rankItems.push(it); }
+          });
+          renderDramaList(list, rankItems, "rankSheet", false, res.hasMore ? () => loadRank(true) : null);
+          return;
+        }
+        const fbQuery = getRankFallbackQuery();
         // Upstream Rank returns empty for genre filters and repeats the same 4 titles on comic/ai/sub-boards;
         // use Search for those so every category, sub-board, and genre tag shows genuinely distinct dramas.
         if (fbQuery && (rankCatId === "comic_series_rank" || rankCatId === "ai_playlet" || rankCatId === "series_album" || !["ranklist_hot_sc", "ranklist_hot_play_sc", "human_hot_sc", "human_hot_play"].includes(rankId) || rankFilter)) {
@@ -2825,8 +2857,15 @@
       if (!rankCats.length) {
         try {
           const panel = await api("RankPanel", []);
-          rankCats = (panel || []).filter(c => c.subs && c.subs.length);
-          if (!rankCats.length) rankCats = [{ id: "all", name: "全部", subs: [{ id: "ranklist_hot_sc", name: "推荐榜" }] }];
+          const aggCat = {
+            id: "aggregate",
+            name: "全站聚合",
+            subs: [
+              { id: "agg_rank", name: "全站热榜" },
+              { id: "agg_new", name: "全站新剧" },
+            ],
+          };
+          rankCats = [aggCat, ...(panel || []).filter(c => c.subs && c.subs.length)];
           const catsEl = document.getElementById("rankCats");
           catsEl.innerHTML = "";
           rankCats.forEach((cat, i) => {

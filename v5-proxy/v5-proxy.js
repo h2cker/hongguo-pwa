@@ -1218,8 +1218,8 @@ const server = http.createServer(async (req, res) => {
           return;
         }
       }
-      if (parsed && (parsed.method === 'FeedCategories' || parsed.method === 'RankPanel' || parsed.method === 'SearchSuggest' || parsed.method === 'Search' || parsed.method === 'Platforms' || parsed.method === 'AggregateSearch' || parsed.method === 'AggregateSearchSuggest')) {
-        const cacheKey = (parsed.method === 'SeriesDetail' || parsed.method === 'SearchSuggest' || parsed.method === 'Search' || parsed.method === 'AggregateSearch' || parsed.method === 'AggregateSearchSuggest')
+      if (parsed && (parsed.method === 'FeedCategories' || parsed.method === 'RankPanel' || parsed.method === 'SearchSuggest' || parsed.method === 'Search' || parsed.method === 'Platforms' || parsed.method === 'AggregateSearch' || parsed.method === 'AggregateSearchSuggest' || parsed.method === 'AggregateRank' || parsed.method === 'AggregateNewSeries')) {
+        const cacheKey = (parsed.method === 'SeriesDetail' || parsed.method === 'SearchSuggest' || parsed.method === 'Search' || parsed.method === 'AggregateSearch' || parsed.method === 'AggregateSearchSuggest' || parsed.method === 'AggregateRank' || parsed.method === 'AggregateNewSeries')
           ? `${parsed.method}:${Array.isArray(parsed.args) ? parsed.args.map(x => String(x || '')).join(':') : ''}`
           : parsed.method;
         const hit = staticRpcCache.get(cacheKey);
@@ -1276,8 +1276,31 @@ const server = http.createServer(async (req, res) => {
         target,
         { method: req.method, agent: httpAgent, headers, timeout: 180000 },
         (proxyRes) => {
-          res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
-          proxyRes.pipe(res);
+          const ct = String(proxyRes.headers['content-type'] || '').toLowerCase();
+          const isM3u8 = req.method === 'GET' && proxyRes.statusCode === 200 && (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(sdcMediaMatch[2]));
+          if (!isM3u8) {
+            res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+            proxyRes.pipe(res);
+            return;
+          }
+          const chunks = [];
+          proxyRes.on('data', (c) => chunks.push(c));
+          proxyRes.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            const rewritten = raw
+              .replace(/(^|\n)\/media\//g, `$1/sdcmedia/${node.idx}/media/`)
+              .replace(/URI="\/media\//g, `URI="/sdcmedia/${node.idx}/media/`);
+            const outBuf = Buffer.from(rewritten, 'utf8');
+            const outHeaders = { ...proxyRes.headers, 'content-length': String(outBuf.length) };
+            delete outHeaders['transfer-encoding'];
+            delete outHeaders['content-encoding'];
+            res.writeHead(200, outHeaders);
+            res.end(outBuf);
+          });
+          proxyRes.on('error', () => {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+          });
         }
       );
       req.on('close', () => { if (!proxyReq.destroyed) proxyReq.destroy(); });
